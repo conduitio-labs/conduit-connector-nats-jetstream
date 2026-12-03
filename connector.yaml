@@ -8,7 +8,7 @@ specification:
   source:
     parameters:
       - name: stream
-        description: Stream is the name of the Stream to be consumed.
+        description: Stream is the name of the stream to read. It must use limits retention.
         type: string
         default: ""
         validations:
@@ -28,23 +28,27 @@ specification:
         validations:
           - type: required
             value: ""
+      - name: acceptFrontier
+        description: |-
+          AcceptFrontier is the one-shot acceptance token printed by a
+          nats.position.unverifiable or nats.stream.truncated error. It waives
+          exactly the missing sequences that error listed, on the same stream,
+          and nothing else. Remove it once the pipeline has read past it.
+        type: string
+        default: ""
+        validations: []
       - name: ackPolicy
-        description: AckPolicy defines how messages should be acknowledged.
+        description: |-
+          AckPolicy is deprecated. Only "explicit", the old default, is accepted:
+          the source keeps no consumer and acks nothing on the server.
         type: string
         default: explicit
-        validations:
-          - type: inclusion
-            value: explicit,none,all
+        validations: []
       - name: bufferSize
-        description: |-
-          BufferSize is a buffer size for consumed messages.
-          It must be set to avoid the problem with slow consumers.
-          See details about slow consumers here https://docs.nats.io/using-nats/developer/connecting/events/slow.
+        description: BufferSize is deprecated and ignored.
         type: int
-        default: "1024"
-        validations:
-          - type: greater-than
-            value: "64"
+        default: ""
+        validations: []
       - name: connectionName
         description: |-
           ConnectionName is the name of the connection that the connector establishes.
@@ -62,24 +66,41 @@ specification:
         default: ""
         validations: []
       - name: deliverPolicy
-        description: DeliverPolicy defines where in the stream the connector should start receiving messages.
+        description: |-
+          DeliverPolicy is where a new pipeline (one without a position) starts:
+          "all" reads the stream from its first message, "new" only messages
+          published after the pipeline starts.
         type: string
         default: all
         validations:
           - type: inclusion
             value: all,new
       - name: deliverSubject
-        description: DeliverSubject specifies the JetStream consumer deliver subject.
+        description: DeliverSubject is deprecated and ignored.
         type: string
         default: ""
         validations: []
       - name: durable
         description: |-
-          Durable is the name of the Consumer, if set will make a consumer durable,
-          allowing resuming consumption where left off.
+          Durable is deprecated. It is used only to find the consumer connector
+          v0.3.x created under this name, to convert a v0.3.x position exactly.
+          The source keeps no consumer of its own.
         type: string
         default: ""
         validations: []
+      - name: legacyPosition
+        description: |-
+          LegacyPosition is what the source does with a position written by
+          connector v0.3.x ({"opt_seq":N}) that cannot be converted: "fail" stops
+          with nats.position.legacy; "replay" re-reads the stream from its first
+          message and stops with nats.position.legacy_history_gone if retention
+          already removed the start of the stream; "replayRetained" re-reads from
+          the first message still in the stream.
+        type: string
+        default: fail
+        validations:
+          - type: inclusion
+            value: fail,replay,replayRetained
       - name: maxReconnects
         description: |-
           MaxReconnects sets the number of reconnect attempts that will be

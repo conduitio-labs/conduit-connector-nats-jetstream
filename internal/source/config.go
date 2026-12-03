@@ -1,4 +1,4 @@
-// Copyright © 2022 Meroxa, Inc.
+// Copyright © 2026 Meroxa, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,24 +17,19 @@ package source
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/config"
 	sdk "github.com/conduitio/conduit-connector-sdk"
-	"github.com/google/uuid"
-	"github.com/nats-io/nats.go"
 )
 
 const (
-	// defaultDeliverSubjectSuffix is the default deliver subject suffix.
-	defaultDeliverSubjectSuffix = "conduit"
-
-	// Values of the deliverPolicy and ackPolicy parameters.
 	deliverPolicyAll  = "all"
 	deliverPolicyNew  = "new"
 	ackPolicyExplicit = "explicit"
-	ackPolicyNone     = "none"
-	ackPolicyAll      = "all"
+
+	legacyPositionFail           = "fail"
+	legacyPositionReplay         = "replay"
+	legacyPositionReplayRetained = "replayRetained"
 )
 
 // Config holds source specific configurable values.
@@ -42,69 +37,56 @@ type Config struct {
 	sdk.DefaultSourceMiddleware
 	config.Config
 
-	// BufferSize is a buffer size for consumed messages.
-	// It must be set to avoid the problem with slow consumers.
-	// See details about slow consumers here https://docs.nats.io/using-nats/developer/connecting/events/slow.
-	BufferSize int `json:"bufferSize" validate:"greater-than=64" default:"1024"`
-	// Stream is the name of the Stream to be consumed.
+	// Stream is the name of the stream to read. It must use limits retention.
 	Stream string `json:"stream" validate:"required"`
-	// Durable is the name of the Consumer, if set will make a consumer durable,
-	// allowing resuming consumption where left off.
-	Durable string `json:"durable"`
-	// DeliverSubject specifies the JetStream consumer deliver subject.
-	DeliverSubject string `json:"deliverSubject"`
-	// DeliverPolicy defines where in the stream the connector should start receiving messages.
+	// DeliverPolicy is where a new pipeline (one without a position) starts:
+	// "all" reads the stream from its first message, "new" only messages
+	// published after the pipeline starts.
 	DeliverPolicy string `json:"deliverPolicy" validate:"inclusion=all|new" default:"all"`
-	// AckPolicy defines how messages should be acknowledged.
-	AckPolicy string `json:"ackPolicy" validate:"inclusion=explicit|none|all" default:"explicit"`
+	// LegacyPosition is what the source does with a position written by
+	// connector v0.3.x ({"opt_seq":N}) that cannot be converted: "fail" stops
+	// with nats.position.legacy; "replay" re-reads the stream from its first
+	// message and stops with nats.position.legacy_history_gone if retention
+	// already removed the start of the stream; "replayRetained" re-reads from
+	// the first message still in the stream.
+	LegacyPosition string `json:"legacyPosition" validate:"inclusion=fail|replay|replayRetained" default:"fail"`
+	// AcceptFrontier is the one-shot acceptance token printed by a
+	// nats.position.unverifiable or nats.stream.truncated error. It waives
+	// exactly the missing sequences that error listed, on the same stream,
+	// and nothing else. Remove it once the pipeline has read past it.
+	AcceptFrontier string `json:"acceptFrontier"`
+
+	// Durable is deprecated. It is used only to find the consumer connector
+	// v0.3.x created under this name, to convert a v0.3.x position exactly.
+	// The source keeps no consumer of its own.
+	Durable string `json:"durable"`
+	// AckPolicy is deprecated. Only "explicit", the old default, is accepted:
+	// the source keeps no consumer and acks nothing on the server.
+	AckPolicy string `json:"ackPolicy" default:"explicit"`
+	// DeliverSubject is deprecated and ignored.
+	DeliverSubject string `json:"deliverSubject"`
+	// BufferSize is deprecated and ignored.
+	BufferSize int `json:"bufferSize"`
 }
 
-// Validate is called by the SDK after the configuration is decoded. It fills
-// in the defaults that cannot be expressed as static `default` tags (the
-// connection name and a generated consumer name) and validates the result.
-// The defaults are the ones the connector applied before the SDK v0.13 config
-// API: an unset durable gets a random name, and an unset deliver subject is
-// derived from that random name, not from a user-supplied durable.
+// Validate is called by the SDK after the configuration is decoded.
 func (c *Config) Validate(ctx context.Context) error {
-	durable := "conduit-connector-nats-jetstream-" + uuid.NewString()
 	if c.ConnectionName == "" {
 		c.ConnectionName = sdk.ConnectorIDFromContext(ctx)
 	}
-	if c.Durable == "" {
-		c.Durable = durable
+
+	var errs []error
+	if c.AckPolicy != "" && c.AckPolicy != ackPolicyExplicit {
+		errs = append(errs, newCodedError(CodeConfigUnsupported,
+			"ackPolicy "+c.AckPolicy+" is no longer supported: the source reads with an ephemeral ordered "+
+				"consumer and acknowledges nothing on the server",
+			"remove ackPolicy from the configuration", nil))
 	}
-	if c.DeliverSubject == "" {
-		c.DeliverSubject = fmt.Sprintf("%s.%s", durable, defaultDeliverSubjectSuffix)
+	if c.AcceptFrontier != "" {
+		if _, err := parseAcceptToken(c.AcceptFrontier); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	return errors.Join(
-		c.DefaultSourceMiddleware.Validate(ctx),
-		c.Config.Validate(),
-	)
-}
-
-func (c Config) NATSDeliverPolicy() nats.DeliverPolicy {
-	switch c.DeliverPolicy {
-	case deliverPolicyAll, "":
-		return nats.DeliverAllPolicy
-	case deliverPolicyNew:
-		return nats.DeliverNewPolicy
-	default:
-		// shouldn't happen, because the SDK should limit the options to only the valid ones
-		panic(fmt.Errorf("invalid deliver policy %q", c.DeliverPolicy))
-	}
-}
-
-func (c Config) NATSAckPolicy() nats.AckPolicy {
-	switch c.AckPolicy {
-	case ackPolicyExplicit:
-		return nats.AckExplicitPolicy
-	case ackPolicyNone:
-		return nats.AckNonePolicy
-	case ackPolicyAll:
-		return nats.AckAllPolicy
-	default:
-		// shouldn't happen, because the SDK should limit the options to only the valid ones
-		panic(fmt.Errorf("invalid ack policy %q", c.AckPolicy))
-	}
+	return errors.Join(append(errs, c.DefaultSourceMiddleware.Validate(ctx), c.Config.Validate())...)
 }

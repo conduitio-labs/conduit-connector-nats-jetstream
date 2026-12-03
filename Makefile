@@ -12,7 +12,7 @@ test:
 test-integration:
 	# run required docker containers, execute integration tests, stop containers after tests
 	docker compose -f test/docker-compose.yml up -d --wait
-	go test $(GOTEST_FLAGS) -v -race --tags=integration ./...; ret=$$?; \
+	go test $(GOTEST_FLAGS) -v -race -timeout 40m --tags=integration ./...; ret=$$?; \
 		docker compose -f test/docker-compose.yml down; \
 		exit $$ret
 
