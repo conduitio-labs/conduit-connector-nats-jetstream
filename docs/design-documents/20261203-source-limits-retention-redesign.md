@@ -1,9 +1,9 @@
 # Source redesign: limits retention, Conduit's position as the only state
 
-Status: proposed, 2026-12-03; revised after review @ 632d109. Decision: DeVaris, 2026-12-03 ("Option A"). It
-supersedes the approach of the pull requests 211, 212, 213 and 216, which are closed when the implementation PR
-opens. Roadmap: Conduit v0.23, "NATS JetStream source and destination (certified from labs `nats-jetstream`)",
-planned in [Conduit #3503](https://github.com/ConduitIO/conduit/pull/3503).
+Status: proposed, 2026-12-03; revised after reviews @ 632d109 and @ 3ed2eb3. Decision: DeVaris, 2026-12-03 ("Option A").
+It supersedes the approach of the pull requests 211, 212, 213 and 216, which are closed when the implementation PR
+opens. Roadmap: Conduit v0.23, "NATS JetStream source and destination (certified from labs `nats-jetstream`)", planned
+in [Conduit #3503](https://github.com/ConduitIO/conduit/pull/3503).
 
 ## Summary
 
@@ -13,9 +13,10 @@ stream's identity) is the only state. The source keeps no durable consumer and n
 or ack state. It supports **limits retention only**: interest and work-queue streams are refused at Open with
 `nats.stream.retention_unsupported`, because on them messages are removed by consumer acks and interest, and the
 source cannot keep the messages after its position without a durable consumer whose state then competes with
-Conduit's. One verification function runs at Open and on every fetched batch, before any record of the batch is
-returned: it proves that the stream is the one the position was read from and that nothing of the subject between
-consecutive delivered sequences was removed. A change the source cannot prove harmless stops it with a coded error.
+Conduit's. One verification function runs at Open and on every fetch (empty fetches included), before any record of a
+fetch is returned: it proves that the stream is the one the position was read from and that nothing of the subject
+between consecutive delivered sequences was removed. A change the source cannot prove harmless stops it with a coded
+error.
 
 ## Context
 
@@ -40,7 +41,7 @@ the only truth.
 
 ### Supported streams and servers
 
-- **Retention**: `limits` only, checked at Open and on every batch (`nats.stream.retention_unsupported`, naming the
+- **Retention**: `limits` only, checked at Open and on every fetch (`nats.stream.retention_unsupported`, naming the
   stream and its policy). The fix text never suggests an action that consumes or discards messages:
   - `interest`: "create a limits-retention stream that mirrors this one and read the mirror; the mirror holds only
     messages published after it was created". A mirror adds a consumer to an interest stream, which keeps messages
@@ -63,7 +64,8 @@ the only truth.
 
 ```json
 {"opt_seq":"v2","v":2,"subject":"orders.created","stream_seq":42,
- "stream_created":"2026-12-03T10:00:00.123456789Z","msg_time":"2026-12-03T11:00:00.000000001Z"}
+ "stream_created":"2026-12-03T10:00:00.123456789Z","msg_time":"2026-12-03T11:00:00.000000001Z",
+ "anchor_seq":97,"anchor_time":"2026-12-03T11:00:02.000000005Z"}
 ```
 
 - `opt_seq: "v2"` is a rollback guard, not data. v0.3.2 decodes positions with `json.Unmarshal` into
@@ -72,13 +74,21 @@ the only truth.
   (`internal/source/iterator.go` at v0.3.2, lines 64–86) then starts from `deliverPolicy`, which with `new` skips
   everything published during the rollback. With a string in `opt_seq`, the decode fails (`json: cannot unmarshal
   string into Go struct field position.opt_seq of type uint64`, verified with v0.3.2's type) and Open fails with
-  `parse position`. So rollback fails closed. Test: `TestPosition_V032RejectsV2` decodes every position the new
-  code writes with v0.3.2's type and expects that error.
+  `parse position`. So rollback fails closed. v0.3.0 and v0.3.1 use the same type
+  (`source/jetstream/position.go:27`), so rollback to them fails closed too. Test: `TestPosition_V032RejectsV2` decodes
+  every position the new code writes with v0.3.2's type and expects that error.
 - `v`: the format version.
 - `subject`: the configured subject the record was read with.
 - `stream_seq`: the stream sequence of the record's message (`metadata.Sequence.Stream`).
 - `stream_created`: the stream's creation time from stream info at Open (UTC).
 - `msg_time`: the server timestamp of the message (UTC).
+- `anchor_seq`, `anchor_time`: the **anchor**, the stream's `LastSeq` and `LastTime` (the newest message of any
+  subject) as seen by the `verify` that admitted the record's batch. It identifies the stream's history up to that
+  point independently of the subject. On a multi-subject stream the anchor is usually much newer than the record's
+  own message, so it survives in the stream long after a quiet subject's last message has aged out.
+
+All times are stored with full nanosecond precision and compared with `time.Time.Equal`. The review measured
+recreates about 15 ms apart, each with a distinct `Created` at nanosecond precision.
 
 Every record carries a position. Conduit stores the position of the last record it acknowledged. That is the only
 input to resume. Unknown versions fail with `nats.position.version` and unparseable positions with
@@ -96,43 +106,101 @@ input to resume. Unknown versions fail with `nats.position.version` and unparsea
 5. Create an ordered consumer: `FilterSubjects: [subject]`, deliver policy `ByStartSequence` at `stream_seq + 1`, or
    the configured `deliverPolicy` when there is no position.
 
-### Verification (Open and every batch)
+### Verification (Open, every fetch, and empty fetches)
 
-One function, `verify`, runs at Open against the stored position, and on every fetched batch against `last`, the
-position of the last record returned (the stored position for the first batch). It uses one `StreamInfo` with
-deleted details. Every failure is closed.
+One function, `verify`, runs:
+
+- at Open, against the stored position;
+- on **every fetch**, including fetches that return no messages, before any record of the fetch is returned.
+
+It compares the stream against `last` (the position of the last record returned, the stored position until then)
+and against the **anchor** `A` (the stream's `LastSeq`/`LastTime` at the previous `verify`, the stored anchor at
+Open). Each run costs one `StreamInfo` with deleted details and at most two `GetMsg` calls, and refreshes `A` in
+memory. Every failure is closed.
 
 | Check | Error |
 | --- | --- |
 | `stream.Created != stream_created` | `nats.stream.recreated` (deleted and created again) |
-| `stream.LastSeq < last.stream_seq` | `nats.stream.recreated` (replaced by an older copy) |
+| `stream.LastSeq < A.seq`, `stream.LastTime < A.time`, or `stream.LastSeq < last.stream_seq` | `nats.stream.recreated` (the stream's history went backwards: replaced by an older copy) |
 | retention is not `limits`; the subject is no longer covered by the stream's subjects | `nats.stream.retention_unsupported`; `nats.stream.subject_not_bound` |
-| At Open, and on a batch where the ordered consumer **reset**, the message at `last.stream_seq` is checked. A reset is detected when the batch's first consumer sequence is not the previous one + 1; a reset restarts at consumer sequence 1. If the message exists and its time ≠ `msg_time`: | `nats.stream.recreated` (restored from a backup, sequence reused) |
-| … if that message is gone: proven continuous only when `LastSeq == last.stream_seq` and `State.LastTime == msg_time`, meaning it was the last message of this same history and the stream aged out empty. Otherwise: | `nats.position.unverifiable`, unless `allowUnverifiedPosition`. The message names `msg_time`, `FirstSeq` and the stream's `MaxAge` |
-| For each jump between consecutive sequences `prev → next` with `next > prev + 1` (at Open, `prev = stream_seq` and `next` is the first sequence the consumer will deliver, so the check runs on the first batch), a removal inside the jump: `FirstSeq > prev + 1` or a deleted sequence in `(prev, next)` | `nats.stream.truncated`, unless `allowStreamGap` |
+| **Anchor check.** The message at `A.seq` exists and its time ≠ `A.time` | `nats.stream.recreated` (restored from a backup, sequence reused) |
+| **Position check.** The message at `last.stream_seq` exists and its time ≠ `msg_time` | `nats.stream.recreated` |
+| **Continuity.** The history up to `A.seq` is proven unchanged when any of these holds: the message at `A.seq` exists with time `A.time`; or the stream aged out empty with `LastSeq == A.seq` and `LastTime == A.time`; or the message at `last.stream_seq` exists with time `msg_time`. When none holds, because both messages are gone and the stream has moved on: | `nats.position.unverifiable`, unless accepted (see below) |
+| For each jump between consecutive sequences `prev → next` with `next > prev + 1` (the first jump starts at the stored position), a removal inside it: `FirstSeq > prev + 1` or a deleted sequence in `(prev, next)` | `nats.stream.truncated`, unless `allowStreamGap` |
 
-Notes on the rules:
+Why this closes the gaps the reviews found:
 
-- **Jumps only.** The truncation rule applies only to non-empty jumps. A contiguous batch `6,7,8` after `last = 5`
-  can see `FirstSeq = 7` by the time `StreamInfo` runs, because 6 aged out after delivery. That is not a gap, and
-  the rule as written does not fire.
-- **Ack-ahead cannot occur.** On a limits stream an ack removes nothing (the source does not ack at all, see
-  below), so a position that lags what was processed finds its messages still there. Comparisons are always
-  against Conduit's position, never consumer state.
-- **Running restore and recreate.** Review probe: delete `E` after `old1..old5`, recreate it, publish `new1..new8`.
-  The ordered consumer resets to `last + 1` and delivers `new6@6 new7@7 new8@8`; a jump-only check would pass.
-  The per-batch `Created` check catches the recreate. A restore keeps `Created`, but it deletes the stream, so the
-  consumer resets, and the reset triggers the message-time check. Tests: `TestRead_StreamRecreatedWhileRunning`,
+- **Restore while caught up and idle** (review @ 3ed2eb3). The probe:
+  1. publish `old1..3`, back up, publish `later1@4 later2@5`;
+  2. the position is 5 and the source is idle at 6;
+  3. remove and restore (`Created` kept, `last=3`), then publish `new1..new4`.
+
+  The consumer resets and delivers `new3@6` with consumer sequence 1, which is indistinguishable from a first
+  delivery, so reset detection cannot be the trigger. Under this design the trigger is gone. The empty fetches
+  while idle run `verify`, which sees `LastSeq 3 < A.seq 5` as soon as the restore lands. If publishing outruns
+  the next check, the first fetch that returns `new3@6` runs the anchor and position checks against message 5,
+  which is now `new2` with another time. Either way the source stops before any record of the new history is
+  returned. Test: `TestRead_StreamRestoredWhileIdle` (the review's exact sequence, with a guard marker on the anchor
+  check), plus `TestRead_StreamRestoredWhileIdle_FastPublish` (publish before the next empty fetch).
+- **Restore or recreate while running.** The same checks on every fetch. A recreate changes `Created`; a restore
+  regresses `LastSeq`/`LastTime` or fails the anchor or position check. Tests: `TestRead_StreamRecreatedWhileRunning`,
   `TestRead_StreamRestoredWhileRunning`.
+- **No reset detection needed.** The checks run on every fetch, so the design no longer depends on noticing that
+  the ordered consumer reset.
+- **Jumps only.** A contiguous batch `6,7,8` after `last = 5` can see `FirstSeq = 7` because 6 aged out after
+  delivery. That is not a gap, and the truncation rule does not fire.
+- **Ack-ahead cannot occur.** On a limits stream an ack removes nothing, and comparisons are always against
+  Conduit's position.
+- **Empty streams** report `deleted=[0]` on both server versions (review). That is harmless to the `(prev, next)`
+  test, and the property-test generator includes it.
+
+### Quiet subjects and the one-shot acceptance
+
+Without the anchor, a multi-subject `MaxAge` stream whose configured subject is quiet for longer than `MaxAge`
+would fail `nats.position.unverifiable` on every restart. Every running reset would fail too, because the
+position's message ages out while other subjects keep publishing. With the anchor:
+
+- **While running**, `A` is refreshed on every fetch, so it is at most one fetch interval old. It ages out only if
+  `MaxAge` is shorter than the fetch interval, or if the whole stream is quiet, and then the aged-out-empty
+  equality proves continuity. Quiet subjects do not trip `verify` while running.
+  Test: `TestRead_QuietSubject_ResetsAndRestarts` (multi-subject stream, `MaxAge` 2s, quiet subject, server restart
+  and leader-change style reset).
+- **At Open**, `A` is the anchor stored with the last record. It is newer than that record's own message, but it is
+  still from when the last record was emitted. If the subject was quiet for longer than `MaxAge` and the stream
+  kept moving, both the anchor's message and the position's message have aged out. Nothing in the stream can then
+  tell this history from a restore that reused those sequences: a restore keeps `Created`, and its new messages
+  have later times.
+  - Gaps are still detected separately. If `FirstSeq ≤ stream_seq + 1` there is none.
+  - The undecidable question is only identity, so the source fails closed with `nats.position.unverifiable`. The
+    message names `stream_seq`, `msg_time`, the anchor, `FirstSeq` and the stream's `MaxAge`.
+  - Test: `TestOpen_QuietSubjectAgedOut`.
+
+The opt-in for that case is **one-shot**, not a standing flag. A standing flag would switch restore detection off
+for good:
+
+- The error prints a token: `<stream_seq>@<msg_time>`. The operator sets `acceptUnverifiedPosition` to exactly that
+  token.
+- The source accepts the unverifiable state only when the stored position's `stream_seq` and `msg_time` equal the
+  token, logs the acceptance at error level, and continues. It does not accept any other position or any other
+  failure (`recreated` and `truncated` still apply).
+- From the next record on, positions carry a new `stream_seq` and a fresh anchor, so the token never matches again.
+  It is inert, and the README tells the operator to remove it.
+- Limitation, stated plainly: Conduit stores a position only with a record. Restarts before the subject's next
+  record reuse the same stored position, so the same token applies to them too. A restore within that window is
+  not detected, because the operator has accepted that exact position. The window closes with the next record.
+- Test: `TestOpen_AcceptUnverifiedPosition_OneShot` checks three things:
+  - a wrong token is refused;
+  - the right token is accepted once;
+  - after a new record, the old token no longer applies (the next unverifiable state fails again).
 
 ### Reading while running
 
-The source fetches batches from the ordered consumer and runs `verify` on each batch before returning any of its
-records. The ordered consumer delivers in stream order, and nats.go recreates it from the last delivered stream
-sequence when it detects a consumer-sequence gap or lost heartbeats. That reset is what makes a running recreate or
-restore dangerous, which is why the identity checks run on every batch and the message-time check runs on every
-reset. Reset behaviour on server restart, half-open connections and leader changes is verified by
-`TestRead_ServerRestart`, `TestRead_HalfOpen` and `TestRead_LeaderStepdown`.
+The source fetches batches from the ordered consumer and runs `verify` on every fetch, empty or not, before
+returning any of its records. The ordered consumer delivers in stream order, and nats.go recreates it from the last
+delivered stream sequence when it detects a consumer-sequence gap or lost heartbeats. That reset is what makes a running
+recreate or restore dangerous, which is why `verify` runs on every fetch, including empty ones (see Verification). Reset
+behaviour on server restart, half-open connections and leader changes is verified by `TestRead_ServerRestart`,
+`TestRead_HalfOpen` and `TestRead_LeaderStepdown`.
 
 - **Why one check after the fetch is enough for gaps.** Delivery is in stream order. A message of the subject
   inside a jump that existed when the consumer passed it would have been delivered. So it was removed before then,
@@ -145,8 +213,9 @@ reset. Reset behaviour on server restart, half-open connections and leader chang
   subject of a removed message, so it stops. `allowStreamGap` is one setting for Open and running (multi-subject
   false positives happen while running, so an Open-only flag would leave those streams unusable). Every accepted
   gap is logged with its sequence range and counted.
-- **Cost.** One `StreamInfo` per batch, plus one `GetMsg` per reset. Deleted details are bounded by the stream's
-  interior deletes. The cost is measured with benchi before certification.
+- **Cost.** One `StreamInfo` and at most two `GetMsg` per fetch, empty fetches included (about one round per fetch wait
+  while idle). Deleted details are bounded by the stream's interior deletes. The cost is measured with benchi before
+  certification.
 
 ### Ack semantics
 
@@ -160,7 +229,7 @@ removes nothing, and nothing on the server depends on it.
   `stream_seq + 1`. A crash anywhere before Conduit stores a position re-delivers from the previous one: duplicates,
   never a skip. A SIGKILL test proves order and no-skip.
 - **Invariant 3** (at-least-once). A record is skipped only if its message disappears before it is read. That is
-  detected at Open and on every batch, and the source stops with a code unless the operator opted into the gap.
+  detected at Open and on every fetch, and the source stops with a code unless the operator opted into the gap.
 
 There is nothing to nak on stop, no redelivery path, and no ack wait.
 
@@ -173,8 +242,11 @@ an expected failure.
 | --- | --- | --- |
 | Stream deleted (pipeline stopped) | Open: `nats.stream.not_found` | `TestOpen_StreamDeleted` |
 | Stream deleted while running | next batch's `StreamInfo` fails: `nats.stream.not_found` | `TestRead_StreamDeletedWhileRunning` |
-| Recreated while running (consumer resets to `last + 1` on the new stream) | per-batch `Created` check: `nats.stream.recreated` | `TestRead_StreamRecreatedWhileRunning` |
-| Restored from a snapshot while running (`Created` kept) | reset → message time at `last`: `nats.stream.recreated` (or `nats.position.unverifiable` if that message is gone) | `TestRead_StreamRestoredWhileRunning` |
+| Recreated while running (consumer resets to `last + 1` on the new stream) | per-fetch `Created` check: `nats.stream.recreated` | `TestRead_StreamRecreatedWhileRunning` |
+| Restored from a snapshot while running (`Created` kept) | `LastSeq`/`LastTime` regression, or the anchor or position message time: `nats.stream.recreated` | `TestRead_StreamRestoredWhileRunning` |
+| Restored while caught up and idle (the consumer resets to consumer sequence 1 before its first delivery) | empty-fetch `verify` (regression) or the first non-empty fetch (anchor/position time): `nats.stream.recreated`, before any record of the new history | `TestRead_StreamRestoredWhileIdle`, `TestRead_StreamRestoredWhileIdle_FastPublish` |
+| Quiet subject on a multi-subject `MaxAge` stream, running resets | proven by the anchor; no error | `TestRead_QuietSubject_ResetsAndRestarts` |
+| Quiet subject longer than `MaxAge`, restart | `nats.position.unverifiable`; one-shot `acceptUnverifiedPosition` token | `TestOpen_QuietSubjectAgedOut`, `TestOpen_AcceptUnverifiedPosition_OneShot` |
 | Recreated, same name (new creation time, sequences restart) | `nats.stream.recreated` | `TestOpen_StreamRecreated`, with the message at the position deleted too: `TestOpen_StreamRecreated_PositionMessageGone` |
 | Restored from a snapshot taken before the position, new messages reuse sequences | `nats.stream.recreated` (message time) | `TestOpen_StreamRestored` (snapshot/restore through `$JS.API`) |
 | Restored from an older snapshot, nothing published since | `nats.stream.recreated` (last sequence) | `TestOpen_PositionPastLastSeq` |
@@ -183,7 +255,8 @@ an expected failure.
 | A message of the subject removed while running (limits, per-subject limit, `DeleteMsg`, subject-filtered purge) | `nats.stream.truncated` before the next record is returned | `TestRead_GapWhileRunning_{MaxMsgs,PerSubject,DeleteMsg,PurgeSubject}` |
 | Message aged out after delivery inside a contiguous batch | no error | `TestRead_ContiguousBatchAgedOut` |
 | Position's message aged out, stream aged out empty (`LastSeq` and `LastTime` match) | resumes | `TestOpen_AgedOutEmpty_Continuous` |
-| Position's message aged out, newer messages present | `nats.position.unverifiable` (opt-in) | `TestOpen_PositionMessageAgedOut` |
+| Position's message aged out, anchor message present | proven by the anchor; resumes | `TestOpen_PositionMessageAgedOut_AnchorPresent` |
+| Position's and anchor's messages aged out, newer messages present | `nats.position.unverifiable` (one-shot token) | `TestOpen_PositionMessageAgedOut` |
 | Pipeline `subject` changed (stored position read for another subject) | `nats.position.subject_mismatch` | `TestOpen_SubjectChanged` |
 | Stream's subjects edited to drop the subject, at Open and while running | `nats.stream.subject_not_bound` | `TestOpen_SubjectNotBound`, `TestRead_SubjectUnboundWhileRunning` |
 | `max_msgs_per_subject` with `discard new` | the publisher is refused when the subject is full; the source is unaffected and delivers what is stored | `TestRead_DiscardNewPerSubject` |
@@ -235,7 +308,7 @@ The README gets an "Upgrading from v0.3.x" section with these steps and the code
 | `durable` | used only to find a v0.3.2 consumer for the conversion; deprecated (announce in this release, warn from the next, remove no earlier than two minors later) |
 | `deliverSubject`, `ackPolicy`, `bufferSize` | consumer settings that no longer apply. `ackPolicy` other than its default is refused with `nats.config.unsupported`, because `none` or `all` silently meant different delivery before. The other two are accepted and ignored with a deprecation warning, same schedule |
 | `deliverPolicy` | kept (`all`, `new`), used only without a position |
-| `legacyPosition`, `allowStreamGap`, `allowUnverifiedPosition` | as described above; `allowStreamGap` is one setting for Open and running |
+| `legacyPosition`, `allowStreamGap`, `acceptUnverifiedPosition` | as described above; `allowStreamGap` is one setting for Open and running; `acceptUnverifiedPosition` takes the one-shot token from the error |
 
 ### Errors
 
@@ -258,7 +331,7 @@ record's position so the stream's duplicate window removes those. The destinatio
 
 - **Crash anywhere.** Restart from Conduit's last stored position: duplicates since then, no skip, in order (kill
   -9 test).
-- **Stream changed while stopped or while running.** `verify` at Open and on every batch. Every outcome either
+- **Stream changed while stopped or while running.** `verify` at Open and on every fetch. Every outcome either
   resumes correctly or fails with a code.
 - **Messages removed while running.** Per-batch gap check (fails closed). Multi-subject false positives fail
   closed, with `allowStreamGap` as the named opt-in.
@@ -338,13 +411,13 @@ Snapshot restore keeping `Created` and reusing sequences was verified on 2.10.20
 
 The reviewer's recommendations @ 632d109, written in as proposed:
 
-1. **`nats.position.unverifiable` stays fail-closed**, with `allowUnverifiedPosition` as the opt-in. "Document a
-   retention margin" is rejected (document-and-defer). The common case is proven without the opt-in: a stream that
-   aged out empty keeps `LastSeq` and `LastTime` (review probe on both servers: `first=4 last=3 msgs=0
-   lastTime=<last message's time>`). `LastSeq == stream_seq` and `State.LastTime == msg_time` mean the position's
-   message was the last of this same history. A restore that reused and aged out those sequences has a different
-   `LastTime`. The non-empty case (the position's message aged out and newer messages present) cannot be proven,
-   because a restore keeps `Created`. It keeps the opt-in, and the error names `msg_time`, `FirstSeq` and `MaxAge`.
+1. **`nats.position.unverifiable` stays fail-closed.** "Document a retention margin" is rejected
+   (document-and-defer). Two things prove continuity without any opt-in:
+   - the anchor (Position, Verification), which covers quiet subjects while running and in most restarts;
+   - a stream that aged out empty keeps `LastSeq` and `LastTime`.
+
+   What remains unprovable (both messages aged out and the stream moved on) needs the one-shot
+   `acceptUnverifiedPosition` token, never a standing flag.
 2. **v0.3.2's leftover consumer is not auto-deleted.** It is logged as "safe to remove if no other application uses
    `<name>`".
 3. **`allowStreamGap` is one setting for Open and running.** Each accepted gap is logged with its sequence range
