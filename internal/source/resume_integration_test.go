@@ -43,6 +43,14 @@ type resumeFixture struct {
 func newResumeFixture(t *testing.T) *resumeFixture {
 	t.Helper()
 
+	return newResumeFixtureWithLimit(t, 0)
+}
+
+// newResumeFixtureWithLimit creates the stream with MaxMsgs set to maxMsgs
+// (0: no limit), so retention removes the oldest messages.
+func newResumeFixtureWithLimit(t *testing.T, maxMsgs int64) *resumeFixture {
+	t.Helper()
+
 	id := uuid.NewString()[:8]
 	f := &resumeFixture{
 		stream:  "resume-" + id,
@@ -56,7 +64,15 @@ func newResumeFixture(t *testing.T) *resumeFixture {
 	t.Cleanup(conn.Close)
 	f.conn = conn
 
-	if err := test.CreateTestStream(conn, f.stream, []string{f.subject}); err != nil {
+	js, err := conn.JetStream()
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	cfg := &nats.StreamConfig{Name: f.stream, Subjects: []string{f.subject}}
+	if maxMsgs > 0 {
+		cfg.MaxMsgs = maxMsgs
+	}
+	if _, err := js.AddStream(cfg); err != nil {
 		t.Fatalf("add stream: %v", err)
 	}
 
@@ -276,5 +292,34 @@ func TestSource_Resume_LegacyPosition(t *testing.T) {
 		if err != nil || parsed.position.StreamSeq != 10 {
 			t.Fatalf("position after replay: %s (err %v), want stream sequence 10", recs[len(recs)-1].Position, err)
 		}
+	})
+}
+
+// TestSource_Resume_LegacyPositionRetention covers a legacy replay on a
+// stream whose retention already removed its first messages. "replay" must
+// not silently start at the first message left: the old position cannot
+// tell whether the removed messages were read. "replayRetained" is the
+// explicit opt-in to start there.
+func TestSource_Resume_LegacyPositionRetention(t *testing.T) {
+	f := newResumeFixtureWithLimit(t, 5)
+	f.publish(t, 1, 10) // retention keeps 6..10
+
+	legacy := opencdc.Position(`{"opt_seq":3}`)
+
+	t.Run("replay", func(t *testing.T) {
+		_, err := f.open(t, legacy, map[string]string{"legacyPosition": "replay"})
+
+		var coded *CodedError
+		if !errors.As(err, &coded) || coded.Code != CodePositionLegacyHistoryGone {
+			t.Fatalf("open at %s: got error %v, want code %s", legacy, err, CodePositionLegacyHistoryGone)
+		}
+	})
+
+	t.Run("replayRetained", func(t *testing.T) {
+		src, err := f.open(t, legacy, map[string]string{"legacyPosition": "replayRetained"})
+		if err != nil {
+			t.Fatalf("open at %s: %v", legacy, err)
+		}
+		expectPayloads(t, "replayRetained", payloads(readAvailable(t, src)), 6, 7, 8, 9, 10)
 	})
 }

@@ -36,7 +36,38 @@ The connector allows you to configure a size of a pending message buffer. If you
 
 ### Position handling
 
-The position is initialized based on incoming messages. To ensure the ability to continue reading from it, the most important message metadata is stored within it.
+Each record's position holds the stream sequence of its message, the creation time of the stream and the timestamp of the message:
+
+```json
+{"v":2,"stream_seq":42,"stream_created":"2026-12-03T10:00:00.123456789Z","msg_time":"2026-12-03T11:00:00.000000001Z"}
+```
+
+On restart the source resumes at the message after the last acknowledged one (`DeliverByStartSequence` at `stream_seq + 1`). Delivery is at-least-once: records that were read but not acknowledged before a stop are delivered again, in stream order.
+
+The source reads the stream named by `stream` and fails at start if `subject` does not belong to it.
+
+### Upgrading from v0.3.x
+
+Connector v0.3.x and earlier wrote positions as `{"opt_seq":N}`. That number is a consumer sequence, not a stream sequence: it grows with every redelivery and restarts for every consumer, so resuming from it could skip records. These positions cannot be converted. A pipeline that ran v0.3.x stops at start with `nats.position.legacy` until you choose what to do with `legacyPosition`:
+
+- `fail` (default): stop with `nats.position.legacy`.
+- `replay`: re-read the stream from its first message. Records already delivered are delivered again. If retention has already removed the start of the stream (its first sequence is above 1), the source stops with `nats.position.legacy_history_gone`: messages removed by retention cannot be replayed, and the old position cannot tell whether they were read.
+- `replayRetained`: re-read from the first message still in the stream, accepting that messages already removed by retention are not delivered. The source logs the stream's first sequence when it starts.
+
+Alternatively, reset the pipeline's position and choose `deliverPolicy`.
+
+Do not downgrade to v0.3.x after a pipeline has written v2 positions: v0.3.x cannot read them and would start from `deliverPolicy`.
+
+### Error codes
+
+Errors returned when the source starts carry a stable code at the start of the message.
+
+| code | meaning | what to do |
+| --- | --- | --- |
+| `nats.position.legacy` | The position was written by v0.3.x or earlier and `legacyPosition` is `fail`. | Set `legacyPosition` (see [Upgrading from v0.3.x](#upgrading-from-v03x)) or reset the position. |
+| `nats.position.legacy_history_gone` | `legacyPosition` is `replay`, but retention has removed the first messages of the stream. | Set `legacyPosition` to `replayRetained` if losing the removed messages is acceptable, or reset the position. |
+| `nats.position.version` | The position has a format version this connector does not know (written by a newer version). | Upgrade the connector to the version that wrote it. |
+| `nats.position.invalid` | The position cannot be parsed. | Reset the pipeline position. |
 
 ### Configuration
 
@@ -61,6 +92,7 @@ The config passed to Configure can contain the following fields.
 | `deliverSubject`           | Specifies the JetStream consumer deliver subject.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | false    | `<durable>.conduit`                |
 | `deliverPolicy`            | Defines where in the stream the connector should start receiving messages. Allowed values are `new` and `all`.<br /><br />-`all` - The connector will start receiving from the earliest available message.<br />-`new` - When first consuming messages, the connector will only start receiving messages that were created after the consumer was created.<br /><br />If the connector starts with non-zero position, the deliver policy will be [DeliverByStartSequence](https://docs.nats.io/nats-concepts/jetstream/consumers#deliverbystartsequence) and the connector will read messages from that position | false    | `all`                              |
 | `ackPolicy`                | Defines how messages should be acknowledged.<br />Allowed values are `explicit`, `all` and `none`<br /><br />- `explicit` - each individual message must be acknowledged<br />- `all` - if the connector receives a series of messages, it only has to ack the last one it received<br />- `none` - the connector doesn’t have to ack any messages                                                                                                                                                                                                                                                               | false    | `explicit`                         |
+| `legacyPosition`           | What to do when resuming from a position written by v0.3.x or earlier (`{"opt_seq":N}`). Allowed values are `fail`, `replay` and `replayRetained`. See [Upgrading from v0.3.x](#upgrading-from-v03x). | false    | `fail`                             |
 
 ## Destination
 

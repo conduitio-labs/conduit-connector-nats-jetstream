@@ -23,6 +23,10 @@ const (
 	// which cannot be resumed without the risk of skipping records, and
 	// legacyPosition is "fail".
 	CodePositionLegacy = "nats.position.legacy"
+	// CodePositionLegacyHistoryGone: legacyPosition is "replay", but the
+	// stream no longer starts at sequence 1, so messages the old position may
+	// not have reached were already removed by retention.
+	CodePositionLegacyHistoryGone = "nats.position.legacy_history_gone"
 	// CodePositionVersion: the position has a format version this code does
 	// not know.
 	CodePositionVersion = "nats.position.version"

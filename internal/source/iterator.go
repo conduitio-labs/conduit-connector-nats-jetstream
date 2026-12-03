@@ -99,13 +99,14 @@ func (p IteratorParams) getSubscriberOpts(ctx context.Context) ([]nats.SubOpt, e
 		// sequence). Either stop, or start from the first message of the
 		// stream, which delivers records again but skips none.
 		// guard: legacy-position-fail tests=TestSource_Resume_LegacyPosition
-		if p.LegacyPosition != legacyPositionReplay {
+		if p.LegacyPosition != legacyPositionReplay && p.LegacyPosition != legacyPositionReplayRetained {
 			return nil, newCodedError(CodePositionLegacy,
 				fmt.Sprintf("position {\"opt_seq\":%d} was written by connector v0.3.x or earlier "+
 					"and holds a consumer sequence, which cannot be resumed without the risk of skipping records",
 					*parsed.legacyConsumerSeq),
 				`set legacyPosition to "replay" to re-read the stream from its first message `+
-					`(records already delivered are delivered again), or reset the pipeline position`, nil)
+					`(records already delivered are delivered again; messages removed by retention cannot be `+
+					`recovered), or reset the pipeline position`, nil)
 		}
 		// DeliverAll, not the configured deliver policy: with "new" a replay
 		// would skip everything already in the stream.
@@ -169,6 +170,10 @@ func NewIterator(ctx context.Context, nc internal.NATSClient, params IteratorPar
 		return nil, fmt.Errorf("get info of stream %q: %w", i.params.Stream, err)
 	}
 	i.streamCreated = info.Created
+
+	if err := checkLegacyReplay(ctx, i.params, info); err != nil {
+		return nil, err
+	}
 
 	subscriberOpts, err := i.params.getSubscriberOpts(ctx)
 	if err != nil {
@@ -343,6 +348,40 @@ func (i *Iterator) Stop() (err error) {
 	return nil
 }
 
+// checkLegacyReplay fails closed when a version 1 position is replayed with
+// legacyPosition "replay" and the stream no longer holds its first message:
+// the old position may not have reached the messages retention removed, and
+// a replay cannot deliver them or tell whether they were read. The operator
+// accepts that explicitly with "replayRetained".
+func checkLegacyReplay(ctx context.Context, p IteratorParams, info *nats.StreamInfo) error {
+	parsed, err := parsePosition(p.SDKPosition)
+	if err != nil || parsed.legacyConsumerSeq == nil {
+		return nil //nolint:nilerr // getSubscriberOpts reports the parse error
+	}
+
+	switch p.LegacyPosition {
+	case legacyPositionReplay:
+		// guard: legacy-replay-history tests=TestSource_Resume_LegacyPositionRetention
+		if info.State.FirstSeq > 1 {
+			return newCodedError(CodePositionLegacyHistoryGone,
+				fmt.Sprintf("stream %q starts at sequence %d: messages 1 to %d were removed by retention, "+
+					"and the v0.3.x position {\"opt_seq\":%d} cannot tell whether they were read",
+					info.Config.Name, info.State.FirstSeq, info.State.FirstSeq-1, *parsed.legacyConsumerSeq),
+				`set legacyPosition to "replayRetained" to re-read from the first message still in the `+
+					`stream, accepting that removed messages are not delivered, or reset the pipeline position`, nil)
+		}
+	case legacyPositionReplayRetained:
+		sdk.Logger(ctx).Warn().
+			Str("stream", info.Config.Name).
+			Uint64("first_seq", info.State.FirstSeq).
+			Uint64("legacy_opt_seq", *parsed.legacyConsumerSeq).
+			Msg("replaying a v0.3.x position from the first message still in the stream " +
+				"(legacyPosition replayRetained); messages removed by retention are not delivered")
+	}
+
+	return nil
+}
+
 // isAlreadyUnsubscribed reports whether err from Unsubscribe means the
 // subscription or its consumer no longer exists.
 func isAlreadyUnsubscribed(err error) bool {
@@ -379,6 +418,7 @@ func (i *Iterator) getMessagePosition(metadata *nats.MsgMetadata) (opencdc.Posit
 	position := position{
 		StreamSeq:     metadata.Sequence.Stream,
 		StreamCreated: i.streamCreated,
+		MsgTime:       metadata.Timestamp,
 	}
 
 	sdkPosition, err := position.marshalSDKPosition()

@@ -33,8 +33,10 @@ import (
 // setting (see getSubscriberOpts).
 //
 // Version 2 holds the stream sequence of the message, which identifies it in
-// the stream for as long as the stream exists, and the creation time of the
-// stream, which identifies the stream itself.
+// the stream for as long as the stream exists, the creation time of the
+// stream, which identifies the stream itself, and the timestamp of the
+// message, which identifies the message at that sequence (a stream restored
+// from a backup keeps its creation time and reuses sequences).
 const positionVersion = 2
 
 // position is the position of a record in a JetStream stream.
@@ -48,6 +50,9 @@ type position struct {
 	// from. A stream that is deleted and created again under the same name
 	// gets a new creation time.
 	StreamCreated time.Time `json:"stream_created"`
+	// MsgTime is the timestamp the server gave the message when it stored
+	// it.
+	MsgTime time.Time `json:"msg_time"`
 }
 
 // marshalSDKPosition marshals the position, stamped with positionVersion.
@@ -86,6 +91,7 @@ func parsePosition(sdkPosition opencdc.Position) (parsedPosition, error) {
 		Version       *int      `json:"v"`
 		StreamSeq     uint64    `json:"stream_seq"`
 		StreamCreated time.Time `json:"stream_created"`
+		MsgTime       time.Time `json:"msg_time"`
 		OptSeq        *uint64   `json:"opt_seq"`
 	}
 	if err := json.Unmarshal(sdkPosition, &raw); err != nil {
@@ -98,9 +104,10 @@ func parsePosition(sdkPosition opencdc.Position) (parsedPosition, error) {
 	case raw.Version == nil && raw.OptSeq != nil:
 		return parsedPosition{legacyConsumerSeq: raw.OptSeq}, nil
 	case raw.Version != nil && *raw.Version == positionVersion:
-		if raw.StreamSeq == 0 || raw.StreamCreated.IsZero() {
+		if raw.StreamSeq == 0 || raw.StreamCreated.IsZero() || raw.MsgTime.IsZero() {
 			return parsedPosition{}, newCodedError(CodePositionInvalid,
-				fmt.Sprintf("position %q has no stream sequence or stream creation time", string(sdkPosition)),
+				fmt.Sprintf("position %q has no stream sequence, stream creation time or message time",
+					string(sdkPosition)),
 				"the position was not written by this connector; reset the pipeline position", nil)
 		}
 
@@ -108,6 +115,7 @@ func parsePosition(sdkPosition opencdc.Position) (parsedPosition, error) {
 			Version:       *raw.Version,
 			StreamSeq:     raw.StreamSeq,
 			StreamCreated: raw.StreamCreated,
+			MsgTime:       raw.MsgTime,
 		}}, nil
 	default:
 		return parsedPosition{}, newCodedError(CodePositionVersion,

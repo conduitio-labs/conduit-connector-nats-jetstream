@@ -27,11 +27,14 @@ func TestPosition_RoundTrip(t *testing.T) {
 	is := is.New(t)
 
 	created := time.Date(2026, 12, 3, 10, 0, 0, 123456789, time.UTC)
-	p := position{StreamSeq: 42, StreamCreated: created}
+	msgTime := time.Date(2026, 12, 3, 11, 0, 0, 1, time.UTC)
+	p := position{StreamSeq: 42, StreamCreated: created, MsgTime: msgTime}
 
 	sdkPos, err := p.marshalSDKPosition()
 	is.NoErr(err)
-	is.Equal(string(sdkPos), `{"v":2,"stream_seq":42,"stream_created":"2026-12-03T10:00:00.123456789Z"}`)
+	is.Equal(string(sdkPos),
+		`{"v":2,"stream_seq":42,"stream_created":"2026-12-03T10:00:00.123456789Z",`+
+			`"msg_time":"2026-12-03T11:00:00.000000001Z"}`)
 
 	got, err := parsePosition(sdkPos)
 	is.NoErr(err)
@@ -40,6 +43,7 @@ func TestPosition_RoundTrip(t *testing.T) {
 	is.Equal(got.position.Version, positionVersion)
 	is.Equal(got.position.StreamSeq, uint64(42))
 	is.True(got.position.StreamCreated.Equal(created))
+	is.True(got.position.MsgTime.Equal(msgTime))
 }
 
 func TestParsePosition_None(t *testing.T) {
@@ -77,8 +81,9 @@ func TestParsePosition_Errors(t *testing.T) {
 		{raw: `{"v":3,"stream_seq":1,"stream_created":"2026-12-03T10:00:00Z"}`, code: CodePositionVersion},
 		{raw: `{"v":1}`, code: CodePositionVersion},
 		{raw: `{}`, code: CodePositionVersion},
-		{raw: `{"v":2,"stream_created":"2026-12-03T10:00:00Z"}`, code: CodePositionInvalid},
-		{raw: `{"v":2,"stream_seq":5}`, code: CodePositionInvalid},
+		{raw: `{"v":2,"stream_created":"2026-12-03T10:00:00Z","msg_time":"2026-12-03T10:00:00Z"}`, code: CodePositionInvalid},
+		{raw: `{"v":2,"stream_seq":5,"msg_time":"2026-12-03T10:00:00Z"}`, code: CodePositionInvalid},
+		{raw: `{"v":2,"stream_seq":5,"stream_created":"2026-12-03T10:00:00Z"}`, code: CodePositionInvalid},
 	}
 
 	for _, tt := range tests {
