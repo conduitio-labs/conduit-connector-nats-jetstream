@@ -16,5 +16,21 @@ bare ordered reader and no checks. In-process, against a real NATS server, no Co
 
 ## Results
 
-Recorded from the workflow run on the PR that introduced the benchmark (GitHub-hosted `ubuntu-latest`). See the PR
-for the run link.
+Workflow run 47221268399 (`bench-verify`, PR #218, GitHub-hosted `ubuntu-latest`, NATS 2.10.20 file storage,
+20,000 subject records plus 2,000 interleaved, 9 rounds per variant):
+
+| Variant | Median | Min | Max | Records/s at the median |
+| --- | --- | --- | --- | --- |
+| With verify on every fetch | 279 ms | 269 ms | 288 ms | 71,582 |
+| Without verify (bare ordered reader) | 83 ms | 81 ms | 86 ms | 239,550 |
+
+Overhead of the median with verify over the median without: **+234.7%** (about 3.3 times the read time). The spread
+is narrow (±4% around each median), so the difference is the checks, not noise.
+
+Where the cost goes: each fetch of at most 100 records adds four request round trips (two `StreamInfo`, one of them
+with deleted details, one `next_by_subj`, one message read at the frontier). At 100 records per fetch that is about
+4 round trips per 100 records on top of the fetch itself. A larger fetch batch amortises it; the checks themselves
+do not depend on the batch size. Before certification this needs a decision: accept the cost, raise the fetch batch
+(and measure), or reduce the reads per fetch without weakening the proof (for example skip the second
+`StreamInfo` when `next_by_subj` returns a message above `A.LastSeq` and the batch was empty — any change to the
+check order needs a design-doc amendment and re-review, because the order is what makes `advance` sound).
