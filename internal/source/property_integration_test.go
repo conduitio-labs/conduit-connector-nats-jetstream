@@ -137,10 +137,12 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 	// the start.
 	forced := []int{opPurgeSubject, opPurgeAll, opRecreate}
 	if e.tgt.storage == jetstream.FileStorage {
-		forced = append(forced, opRestore)
+		forced = append(forced, opRestore, opRestore) // the case only file storage has
 	}
 	forcedOp := forced[rng.Intn(len(forced))]
-	forcedStep := 3 + rng.Intn(12)
+	// Early, because most histories stop within a few steps (age-out or a
+	// delete of an unread message).
+	forcedStep := 1 + rng.Intn(4)
 	if forcedOp == opRestore {
 		h.structural(opSnapshot)
 	}
