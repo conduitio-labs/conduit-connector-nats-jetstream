@@ -130,8 +130,13 @@ func TestSource_Read_JetStream_backoffRetry(t *testing.T) {
 	}
 }
 
-func createTestJetStream(stream, subject string) (sdk.Source, error) {
-	source := NewSource()
+func createTestJetStream(stream, subject string) (*Source, error) {
+	// The connector itself, without the SDK middleware: these tests check that
+	// Read returns sdk.ErrBackoffRetry when the stream is empty. Since SDK v0.16
+	// the batch middleware reads in the background and absorbs that error, so
+	// the wrapped source never returns it to a direct caller. The wrapped path,
+	// as Conduit drives it, is covered by TestAcceptance.
+	source := &Source{}
 	err := test.ConfigureSource(context.Background(), source, map[string]string{
 		"urls":    test.TestURL,
 		"subject": subject,
