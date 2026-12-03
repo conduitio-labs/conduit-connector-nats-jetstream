@@ -27,7 +27,6 @@ import (
 	"time"
 
 	sdk "github.com/conduitio/conduit-connector-sdk"
-	"github.com/nats-io/nats.go/jetstream"
 )
 
 // benchConfig is the committed configuration of the verify-overhead
@@ -59,10 +58,13 @@ func TestBench_VerifyOverhead(t *testing.T) {
 	tgt := targets[cfg.target]
 	e := newEnv(t, tgt, nil)
 	ctx := context.Background()
+	total := 0 // messages of the subject: what each measurement reads
 	for i := range cfg.messages + cfg.others {
 		subj := e.subj
-		if i%(cfg.messages/cfg.others+1) == 0 && cfg.others > 0 {
+		if cfg.others > 0 && i%(cfg.messages/cfg.others+1) == 0 {
 			subj = e.other
+		} else {
+			total++
 		}
 		if _, err := e.js.PublishAsync(subj, []byte("payload-"+strconv.Itoa(i))); err != nil {
 			t.Fatal(err)
@@ -73,13 +75,6 @@ func TestBench_VerifyOverhead(t *testing.T) {
 	case <-time.After(2 * time.Minute):
 		t.Fatal("publish did not complete")
 	}
-	total := 0
-	{
-		s, _ := e.js.Stream(ctx, e.stream)
-		st, _ := s.Info(ctx, jetstream.WithSubjectFilter(e.subj))
-		total = int(st.State.Msgs) //nolint:gosec // a test stream of at most 10^5 messages
-	}
-
 	withVerify := func() time.Duration {
 		src := e.mustOpen(nil, noAdv)
 		defer func() { _ = src.Teardown(ctx) }()
