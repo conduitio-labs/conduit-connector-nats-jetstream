@@ -221,22 +221,37 @@ func (i *Iterator) Ack(sdkPosition opencdc.Position) error {
 	return nil
 }
 
+// unAckAll naks every message that was read but not acked, so the server
+// redelivers it, and forgets it. It runs from the disconnect handler and again
+// from Stop, so a message must be nak'd once only: a second Nak fails with
+// nats.ErrMsgAlreadyAckd. A record is never lost by a failed nak here: the
+// next Open resumes from the position of the last acked record
+// (StartSequence(optSeq+1)), not from the consumer's state.
 func (i *Iterator) unAckAll() error {
-	// explicity not acking unackedMessages
-	for _, msg := range i.unackMessages {
-		if err := msg.Nak(); err != nil {
-			return fmt.Errorf("not ack (when stopping): %w", err)
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	var errs []error
+	for seq, msg := range i.unackMessages {
+		if err := msg.Nak(); err != nil && !errors.Is(err, nats.ErrMsgAlreadyAckd) {
+			errs = append(errs, fmt.Errorf("nak message %d: %w", seq, err))
 		}
+		delete(i.unackMessages, seq)
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // Stop stops the Iterator, unsubscribes from a subject.
 func (i *Iterator) Stop() (err error) {
 	if i.subscription != nil {
-		// it will delete a consumer belonged to the subscription as well
-		if err = i.subscription.Unsubscribe(); err != nil {
+		// It deletes the consumer the subscription created as well. The
+		// subscription is bound to the context passed to Open, and nats.go
+		// unsubscribes it itself once that context is cancelled, which the
+		// SDK does when the source is stopped. By the time Teardown runs the
+		// subscription can therefore already be gone; that is the state Stop
+		// wants, not a failure.
+		if err = i.subscription.Unsubscribe(); err != nil && !isAlreadyUnsubscribed(err) {
 			return fmt.Errorf("unsubscribe: %w", err)
 		}
 	}
@@ -247,6 +262,13 @@ func (i *Iterator) Stop() (err error) {
 	}
 
 	return nil
+}
+
+// isAlreadyUnsubscribed reports whether err from Unsubscribe means the
+// subscription or its consumer no longer exists.
+func isAlreadyUnsubscribed(err error) bool {
+	return errors.Is(err, nats.ErrBadSubscription) ||
+		errors.Is(err, nats.ErrConsumerNotFound)
 }
 
 // messageToRecord converts a *nats.Msg to a opencdc.Record.

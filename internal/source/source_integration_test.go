@@ -163,3 +163,80 @@ func createTestJetStream(stream, subject string) (*Source, error) {
 
 	return source, nil
 }
+
+// TestSource_Teardown_AfterOpenContextCancelled is the regression test for
+// the "stop source: unsubscribe: nats: invalid subscription" and "consumer
+// not found" failures in TestAcceptance. The SDK cancels the context passed
+// to Open when it stops the source, nats.go then unsubscribes the
+// subscription on its own, and Teardown must not fail because the
+// subscription is already gone. It also naks a read-but-unacked message twice
+// (disconnect handler, then Stop), which must not fail either.
+func TestSource_Teardown_AfterOpenContextCancelled(t *testing.T) {
+	stream, subject := "mystreamteardown", "foo_teardown"
+
+	source := &Source{}
+	err := test.ConfigureSource(context.Background(), source, map[string]string{
+		"urls":    test.TestURL,
+		"subject": subject,
+		"stream":  stream,
+	})
+	if err != nil {
+		t.Fatalf("configure source: %v", err)
+	}
+
+	testConn, err := test.GetTestConnection()
+	if err != nil {
+		t.Fatalf("get test connection: %v", err)
+	}
+	defer testConn.Close()
+
+	if err := test.CreateTestStream(testConn, stream, []string{subject}); err != nil {
+		t.Fatalf("add stream: %v", err)
+	}
+
+	openCtx, cancelOpen := context.WithCancel(context.Background())
+	defer cancelOpen()
+
+	if err := source.Open(openCtx, nil); err != nil {
+		t.Fatalf("open source: %v", err)
+	}
+
+	if err := testConn.Publish(subject, []byte(`{"level": "info"}`)); err != nil {
+		t.Fatalf("publish message: %v", err)
+	}
+
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelRead()
+
+	for {
+		_, err = source.Read(readCtx)
+		if errors.Is(err, sdk.ErrBackoffRetry) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("read message: %v", err)
+		}
+
+		break
+	}
+
+	// The record is read and not acked. Unack it once, as the disconnect
+	// handler does, before Stop does it again.
+	if err := source.iterator.unAckAll(); err != nil {
+		t.Fatalf("first unAckAll: %v", err)
+	}
+
+	cancelOpen()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for source.iterator.subscription.IsValid() {
+		if time.Now().After(deadline) {
+			t.Fatal("subscription still valid 5s after the Open context was cancelled")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := source.Teardown(context.Background()); err != nil {
+		t.Fatalf("teardown source: %v", err)
+	}
+}
