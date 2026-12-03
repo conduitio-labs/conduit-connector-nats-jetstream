@@ -814,7 +814,8 @@ inactive threshold, so repeated gaps do not pile up consumers.
 
 The generator now also produces subject purges with keep, full purges, stream recreates, and snapshots and
 restores (file storage only: memory streams cannot be snapshotted, "snapshot failed: no impl", and a file snapshot
-cannot be restored as a memory stream). Added properties: a sentinel published after every restart and at the end
+cannot be restored as a memory stream). Each history gets one of these early, forced (random ones alone were
+reached by none of the 24 CI histories, which all stopped first). Added properties: a sentinel published after every restart and at the end
 of each history must be returned (or the source must stop), which catches a skipped tail; and after a recreate, or a
 restore to a snapshot older than a record the run returned, the source must stop before returning another record.
 Messages a restore destroys before the source returned them are the accepted restore residual and are dropped

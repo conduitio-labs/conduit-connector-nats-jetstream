@@ -131,7 +131,23 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 	if !h.open() {
 		return
 	}
+	// Random structural operations are rare (most histories stop before
+	// one), so every history also gets one forced, early: a purge, a full
+	// purge, a recreate or (file storage) a restore to a snapshot taken at
+	// the start.
+	forced := []int{opPurgeSubject, opPurgeAll, opRecreate}
+	if e.tgt.storage == jetstream.FileStorage {
+		forced = append(forced, opRestore)
+	}
+	forcedOp := forced[rng.Intn(len(forced))]
+	forcedStep := 3 + rng.Intn(12)
+	if forcedOp == opRestore {
+		h.structural(opSnapshot)
+	}
 	for step := 0; step < 40; step++ {
+		if step == forcedStep {
+			h.structural(forcedOp)
+		}
 		switch op := rng.Intn(10); {
 		case op < 3:
 			h.publish(e.subj)
@@ -155,7 +171,7 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 			}
 		default:
 			if rng.Intn(3) == 0 { // these end most histories too
-				h.structural()
+				h.structural(rng.Intn(opCount))
 			} else {
 				h.publish(e.subj)
 			}
@@ -168,8 +184,18 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 	}
 }
 
-// structural purges, recreates, snapshots or restores the stream.
-func (h *history) structural() {
+const (
+	opPurgeSubject = iota
+	opPurgeAll
+	opRecreate
+	opSnapshot
+	opRestore
+	opCount
+)
+
+// structural purges, recreates, snapshots or restores the stream. Snapshot
+// and restore are file storage only; on memory they publish instead.
+func (h *history) structural(op int) {
 	h.t.Helper()
 	ctx := h.e.ctx()
 	s, err := h.e.js.Stream(ctx, h.e.stream)
@@ -177,19 +203,21 @@ func (h *history) structural() {
 		h.t.Fatal(err)
 	}
 	file := h.e.tgt.storage == jetstream.FileStorage
-	switch op := h.rng.Intn(5); {
-	case op == 0:
+	switch {
+	case op == opPurgeSubject:
 		// Purged messages count as published: an unread one must not be
 		// skipped silently.
 		if err := s.Purge(ctx, jetstream.WithPurgeSubject(h.e.subj),
 			jetstream.WithPurgeKeep(h.rng.Uint64()%3)); err != nil {
 			h.t.Fatalf("purge subject: %v", err)
 		}
-	case op == 1:
+		h.t.Log("purged the subject")
+	case op == opPurgeAll:
 		if err := s.Purge(ctx); err != nil {
 			h.t.Fatalf("purge: %v", err)
 		}
-	case op == 2:
+		h.t.Log("purged the stream")
+	case op == opRecreate:
 		if err := h.e.js.DeleteStream(ctx, h.e.stream); err != nil {
 			h.t.Fatalf("delete: %v", err)
 		}
@@ -199,7 +227,7 @@ func (h *history) structural() {
 		h.published = map[uint64]string{}
 		h.mustStop = true
 		h.t.Log("recreated the stream")
-	case op == 3 && file:
+	case op == opSnapshot && file:
 		h.snap = h.e.backup()
 		h.snapLast = h.e.info().State.LastSeq
 		h.snapPub = map[uint64]string{}
@@ -208,7 +236,7 @@ func (h *history) structural() {
 				h.snapPub[seq] = p
 			}
 		}
-	case op == 4 && file && h.snap != nil:
+	case op == opRestore && file && h.snap != nil:
 		h.e.restore(h.snap)
 		h.published = maps.Clone(h.snapPub)
 		if h.boundary > h.snapLast {
