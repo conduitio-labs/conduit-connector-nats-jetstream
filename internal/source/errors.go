@@ -25,6 +25,7 @@ const (
 	CodeRetentionUnsupported     = "nats.stream.retention_unsupported"
 	CodePerSubjectLimits         = "nats.stream.per_subject_limits_unsupported"
 	CodeSubjectNotBound          = "nats.stream.subject_not_bound"
+	CodeMirrorUnsupported        = "nats.stream.mirror_unsupported"
 	CodeStreamRecreated          = "nats.stream.recreated"
 	CodeStreamTruncated          = "nats.stream.truncated"
 	CodeStateInconsistent        = "nats.stream.state_inconsistent"

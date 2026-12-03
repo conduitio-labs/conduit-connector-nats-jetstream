@@ -29,9 +29,11 @@ If your NATS server has a configured authentication you can pass an authenticati
 
 - **NATS server 2.9.0 or newer.** Older servers are refused with `nats.server_unsupported`.
 - **Limits retention only.** Interest and work-queue streams are refused with `nats.stream.retention_unsupported`.
-  For an interest stream, create a limits-retention stream that mirrors it and read the mirror; the mirror holds
-  only messages published after it was created. A work-queue stream cannot be read without consuming its messages,
-  so do not mirror or source it for this connector.
+  To read such data, publish the subject to a limits-retention stream as well and read that stream.
+- **No mirrors and no sourced streams.** A stream with `mirror` or `sources` is refused with
+  `nats.stream.mirror_unsupported`. When the origin stream is deleted and created again, the copy silently drops the
+  origin's new messages whose sequences it already holds, and nothing in the copy shows the gap (verified on NATS
+  2.9.25 and 2.10.20). Read the stream the messages are published to.
 - **No per-subject limits that discard old messages** (`max_msgs_per_subject` without `discard_new_per_subject`):
   such a stream drops older unread messages of the subject. Refused with
   `nats.stream.per_subject_limits_unsupported`.
@@ -68,6 +70,7 @@ skipping records (see [Upgrading from v0.3.x](#upgrading-from-v03x)).
 | `urls` | Connection URLs, joined by commas, for example `nats://127.0.0.1:4222`. | **true** | |
 | `stream` | The stream to read. It must use limits retention. | **true** | |
 | `subject` | The subject (wildcards allowed) to read from the stream. | **true** | |
+| `fetchBatchSize` | Most messages one fetch returns. The source runs its checks once per fetch (four server round trips), so a larger batch costs less per record; it does not change what is checked. See [docs/benchmarks/verify-overhead.md](docs/benchmarks/verify-overhead.md). | false | `1000` |
 | `deliverPolicy` | Where a pipeline without a position starts: `all` (the stream's first message) or `new` (only messages published after it starts). | false | `all` |
 | `acceptFrontier` | One-shot acceptance token printed by a `nats.position.unverifiable` or `nats.stream.truncated` error. See [Accepting a stopped state](#accepting-a-stopped-state-acceptfrontier). | false | |
 | `legacyPosition` | What to do with a v0.3.x position that cannot be converted: `fail`, `replay` or `replayRetained`. See [Upgrading from v0.3.x](#upgrading-from-v03x). | false | `fail` |
@@ -89,6 +92,7 @@ skipping records (see [Upgrading from v0.3.x](#upgrading-from-v03x)).
 | `nats.stream.not_found` | The stream does not exist (deleted). | Check whether records were lost; reset the pipeline position. |
 | `nats.stream.retention_unsupported` | Interest or work-queue retention, or retention changed while running (records may be missing). | See [Supported streams](#supported-streams-and-servers). |
 | `nats.stream.per_subject_limits_unsupported` | The stream drops older messages per subject. | Read a stream without per-subject limits. |
+| `nats.stream.mirror_unsupported` | The stream is a mirror or sources from other streams; such a copy can drop messages without a trace. | Read the stream the messages are published to. |
 | `nats.stream.subject_not_bound` | The stream does not store the subject. | Fix `subject` or the stream's subjects. |
 | `nats.stream.recreated` | The stream is not the history the source read: recreated, or restored from an older snapshot. **No token can accept this.** | Check whether records were lost; reset the pipeline position. |
 | `nats.stream.truncated` | Sequences above the verified frontier were removed before they were read (age-out, purge, delete). They may be messages of the subject; an operator's delete of another subject also shows here. | Check whether records were lost; accept exactly this state with the printed token, or reset the position. |

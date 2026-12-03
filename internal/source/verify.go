@@ -338,8 +338,8 @@ func checkStreamConfig(name, subject string, cfg *jetstream.StreamConfig) error 
 			fmt.Sprintf("stream %q uses interest retention; the source supports limits retention only. If the "+
 				"retention changed while the pipeline ran, records published or removed since the previous check "+
 				"may be missing", name),
-			"create a limits-retention stream that mirrors this one and read the mirror; the mirror holds only "+
-				"messages published after it was created", nil)
+			"publish the subject to a limits-retention stream and read that stream; do not read a mirror or "+
+				"sourced copy of this stream (see the README: a mirror can drop messages without a trace)", nil)
 	default:
 		return newCodedError(CodeRetentionUnsupported,
 			fmt.Sprintf("stream %q uses %s retention; the source supports limits retention only, and a "+
@@ -353,8 +353,15 @@ func checkStreamConfig(name, subject string, cfg *jetstream.StreamConfig) error 
 				"unread messages of the subject can disappear", name, cfg.MaxMsgsPerSubject),
 			"read a stream without per-subject limits (discard new per subject is supported)", nil)
 	}
-	mirrored := cfg.Mirror != nil || len(cfg.Sources) > 0
-	if (!mirrored || len(cfg.Subjects) > 0) && !subjectBound(subject, cfg.Subjects) {
+	// guard: mirror-refused tests=TestOpen_MirrorRefused
+	if cfg.Mirror != nil || len(cfg.Sources) > 0 {
+		return newCodedError(CodeMirrorUnsupported,
+			fmt.Sprintf("stream %q is a mirror of or sources from another stream; when the origin is deleted and "+
+				"created again, the copy silently drops the origin's new messages that reuse sequences it already "+
+				"holds, and nothing in the copy shows it", name),
+			"read the stream the messages are published to (with limits retention)", nil)
+	}
+	if !subjectBound(subject, cfg.Subjects) {
 		return newCodedError(CodeSubjectNotBound,
 			fmt.Sprintf("stream %q does not store subject %q (its subjects: %v)", name, subject, cfg.Subjects),
 			"configure a subject the stream stores", nil)

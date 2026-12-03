@@ -26,7 +26,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // benchConfig is the committed configuration of the verify-overhead
@@ -37,7 +39,8 @@ var benchConfig = struct {
 	others   int // messages of another subject interleaved
 	rounds   int // measurements per variant, alternating
 	target   int // index in targets
-}{messages: 20000, others: 2000, rounds: 9, target: 0}
+	batch    int // fetchBatchSize for both variants
+}{messages: 20000, others: 2000, rounds: 9, target: 0, batch: 1000}
 
 // TestBench_VerifyOverhead measures, in-process against a real server, the
 // time to read the same stream with the source (verify on every fetch) and
@@ -49,12 +52,9 @@ func TestBench_VerifyOverhead(t *testing.T) {
 		t.Skip("set NATS_BENCH=1 to run the verify-overhead benchmark")
 	}
 	cfg := benchConfig
-	if n, err := strconv.Atoi(os.Getenv("NATS_BENCH_MESSAGES")); err == nil && n > 0 {
-		cfg.messages = n
-	}
-	if n, err := strconv.Atoi(os.Getenv("NATS_BENCH_ROUNDS")); err == nil && n > 0 {
-		cfg.rounds = n
-	}
+	envInt("NATS_BENCH_MESSAGES", &cfg.messages)
+	envInt("NATS_BENCH_ROUNDS", &cfg.rounds)
+	envInt("NATS_BENCH_BATCH", &cfg.batch)
 	tgt := targets[cfg.target]
 	e := newEnv(t, tgt, nil)
 	ctx := context.Background()
@@ -76,7 +76,10 @@ func TestBench_VerifyOverhead(t *testing.T) {
 		t.Fatal("publish did not complete")
 	}
 	withVerify := func() time.Duration {
-		src := e.mustOpen(nil, noAdv)
+		src := e.mustOpen(nil, srcOpts{
+			noAdvisories: true,
+			cfg:          map[string]string{"fetchBatchSize": strconv.Itoa(cfg.batch)},
+		})
 		defer func() { _ = src.Teardown(ctx) }()
 		start := time.Now()
 		n := 0
@@ -100,13 +103,17 @@ func TestBench_VerifyOverhead(t *testing.T) {
 		}
 		r := newOrderedReader(s, e.subj, 1)
 		defer r.close(ctx)
+		created := s.CachedInfo().Created
 		start := time.Now()
 		n := 0
+		wait := fetchWait
 		for n < total {
-			msgs, err := r.fetch(ctx, fetchBatch, fetchWait)
+			msgs, err := r.fetch(ctx, cfg.batch, wait)
 			if err != nil {
 				t.Fatal(err)
 			}
+			wait = 0 // the stream holds a backlog, as the source's verify would see
+			benchRecords(t, e.subj, created, msgs)
 			n += len(msgs)
 		}
 
@@ -135,6 +142,38 @@ func TestBench_VerifyOverhead(t *testing.T) {
 	}
 	mw := report("with verify", with)
 	mo := report("without verify", without)
-	fmt.Printf("VERIFY_OVERHEAD target=%s records=%d rounds=%d overhead=%.1f%%\n",
-		tgt.name, total, cfg.rounds, 100*(float64(mw)/float64(mo)-1))
+	fmt.Printf("VERIFY_OVERHEAD target=%s records=%d rounds=%d batch=%d overhead=%.1f%%\n",
+		tgt.name, total, cfg.rounds, cfg.batch, 100*(float64(mw)/float64(mo)-1))
+}
+
+// benchRecords builds records from msgs the way Source.read does (position
+// marshal, metadata, record), so the baseline differs from the source only by
+// verify.
+func benchRecords(t *testing.T, subj string, created time.Time, msgs []jetstream.Msg) {
+	t.Helper()
+	for _, m := range msgs {
+		md, err := m.Metadata()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos, err := position{
+			Subject: subj, StreamSeq: md.Sequence.Stream, StreamCreated: created,
+			MsgTime: md.Timestamp, Frontier: frontier{Seq: md.Sequence.Stream, Time: md.Timestamp},
+		}.marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta := opencdc.Metadata{}
+		meta.SetCreatedAt(md.Timestamp)
+		meta["nats.subject"] = m.Subject()
+		_ = sdk.Util.Source.NewRecordCreate(pos, meta, nil, opencdc.RawData(m.Data()))
+	}
+}
+
+// envInt sets *v from the environment variable name when it holds a positive
+// integer.
+func envInt(name string, v *int) {
+	if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n > 0 {
+		*v = n
+	}
 }

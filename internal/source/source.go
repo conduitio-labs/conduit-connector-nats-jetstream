@@ -39,8 +39,6 @@ import (
 )
 
 const (
-	// fetchBatch is the most messages one fetch returns.
-	fetchBatch = 100
 	// fetchWait is how long a fetch waits for messages. An empty fetch still
 	// runs verify, so a change to an idle stream is seen within this time.
 	fetchWait = time.Second
@@ -82,6 +80,8 @@ type Source struct {
 	// testNoAdvisories, when set (tests only), skips the advisory
 	// subscriptions, so verify's own detection can be tested.
 	testNoAdvisories bool
+	// fullBatch is true when the last fetch returned a full batch.
+	fullBatch bool
 }
 
 // NewSource creates a new instance of the Source.
@@ -352,7 +352,15 @@ func (s *Source) read(ctx context.Context) (opencdc.Record, error) {
 		return opencdc.Record{}, err
 	}
 
-	msgs, fetchErr := s.reader.fetch(ctx, fetchBatch, fetchWait)
+	// After a full batch the stream likely holds more: fetch what is there
+	// now instead of waiting to fill the next batch. This changes only how
+	// long a fetch waits, not what verify checks.
+	wait := fetchWait
+	if s.fullBatch {
+		wait = 0
+	}
+	msgs, fetchErr := s.reader.fetch(ctx, s.batchSize(), wait)
+	s.fullBatch = len(msgs) == s.batchSize()
 	recs := make([]delivery, 0, len(msgs))
 	for _, m := range msgs {
 		md, _ := m.Metadata() // checked by the reader
@@ -395,6 +403,14 @@ func (s *Source) read(ctx context.Context) (opencdc.Record, error) {
 	s.buf = s.buf[1:]
 
 	return rec, nil
+}
+
+func (s *Source) batchSize() int {
+	if s.config.FetchBatchSize > 0 {
+		return s.config.FetchBatchSize
+	}
+
+	return 1000
 }
 
 // Ack does nothing toward NATS: on a limits stream an ack removes nothing, and

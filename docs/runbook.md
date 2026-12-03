@@ -69,6 +69,17 @@ hides deleted tail messages.
 
 **Remediation.** Use file storage, or a NATS server 2.10 or newer.
 
+## `nats.stream.mirror_unsupported`
+
+**Symptom.** The source does not start and reports `nats.stream.mirror_unsupported`.
+
+**Diagnosis.** The configured `stream` has `mirror` or `sources` set. When the origin is deleted and created
+again, the copy keeps the origin's old sequences and silently drops new origin messages that reuse them; the copy's
+own state shows no gap, so the source cannot detect it.
+
+**Remediation.** Point `stream` at the stream the messages are published to (limits retention). Do not work around
+the refusal by reading the copy.
+
 ## Restore of a stream a pipeline reads
 
 **Risk (accepted by DeVaris, 2026-12-03).** A restore to a snapshot that contains everything the source verified

@@ -19,6 +19,7 @@ package source
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/rand"
 	"os"
 	"slices"
@@ -43,9 +44,11 @@ func propertyIterations() int {
 
 // TestProperty_NoSkipOrderedFailClosed runs generated histories against the
 // real servers: random publishes to the subject and to another subject,
-// deletes, age-out (MaxMsgs), reads with a random acknowledged prefix, and
-// restarts from the stored position, with operations also injected between
-// verify's three server reads. Properties, for every history:
+// deletes, subject purges with keep, full purges, stream recreates, snapshot
+// and restore (file storage only), age-out (MaxMsgs), reads with a random
+// acknowledged prefix, and restarts from the stored position, with operations
+// also injected between verify's three server reads. Properties, for every
+// history:
 //
 //   - ordering: the source returns the subject's messages in strictly
 //     increasing stream sequence within a run, and after a restart starts
@@ -54,7 +57,26 @@ func propertyIterations() int {
 //     position and the first record of a run) no published message of the
 //     subject exists that was not returned. Such a message was removed before
 //     it was read, and the source must have stopped instead;
+//   - no skipped tail: after every restart and at the end of the history a
+//     sentinel is published to the subject and must be returned (or the
+//     source must stop), so a frontier that silently moved past an unread,
+//     removed message is caught even when no later record would have been;
+//   - replaced stream: after a recreate, or a restore to a snapshot older than
+//     a record this run already returned, the source must stop before it
+//     returns another record (a new pipeline, opened with no stored position,
+//     starts over);
 //   - fail closed: any stop is one of the source's coded errors.
+//
+// What memory storage cannot generate: snapshots ("snapshot failed: no impl")
+// and therefore restores, and a file snapshot cannot be restored as a memory
+// stream either ("memory streams do not support snapshots"). Memory histories
+// still get recreates and purges.
+//
+// A restore loses the messages published after the snapshot. When the source
+// had not returned them, that loss is the restore residual DeVaris accepted
+// (conduitio-labs/conduit-connector-nats-jetstream#217,
+// issuecomment-7390929966), so the oracle drops them; it still requires every
+// message published after the restore to be returned.
 //
 // A stop ends the history (that is the fail-closed outcome). Each history is
 // logged with its seed for reproduction (NATS_PROPERTY_SEED).
@@ -89,6 +111,14 @@ type history struct {
 	boundary  uint64           // last returned (or stored) subject sequence in this run
 	pending   []opencdc.Record // returned, not yet acknowledged
 	stops     map[string]int
+
+	// mustStop is set when the stream was replaced under the source; any
+	// record returned before a stop is a violation.
+	mustStop bool
+	cfg      jetstream.StreamConfig
+	snap     *streamSnapshot
+	snapLast uint64
+	snapPub  map[uint64]string
 }
 
 func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
@@ -97,6 +127,7 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 	maxMsgs := int64(15 + rng.Intn(60))
 	e := newEnv(t, tgt, func(c *jetstream.StreamConfig) { c.MaxMsgs = maxMsgs })
 	h := &history{t: t, e: e, rng: rng, published: map[uint64]string{}, stops: map[string]int{}}
+	h.cfg = e.info().Config
 	if !h.open() {
 		return
 	}
@@ -116,19 +147,96 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 			if !h.read() {
 				return
 			}
-		default:
+		case op < 10:
 			h.ack()
 			_ = h.src.Teardown(context.Background())
-			if !h.open() {
+			if !h.open() || !h.sentinel() {
 				return
+			}
+		default:
+			if rng.Intn(3) == 0 { // these end most histories too
+				h.structural()
+			} else {
+				h.publish(e.subj)
 			}
 		}
 	}
 	h.ack()
 	_ = h.src.Teardown(context.Background())
-	if h.open() && h.read() {
+	if h.open() && h.sentinel() {
 		t.Log("history completed without a stop")
 	}
+}
+
+// structural purges, recreates, snapshots or restores the stream.
+func (h *history) structural() {
+	h.t.Helper()
+	ctx := h.e.ctx()
+	s, err := h.e.js.Stream(ctx, h.e.stream)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	file := h.e.tgt.storage == jetstream.FileStorage
+	switch op := h.rng.Intn(5); {
+	case op == 0:
+		// Purged messages count as published: an unread one must not be
+		// skipped silently.
+		if err := s.Purge(ctx, jetstream.WithPurgeSubject(h.e.subj),
+			jetstream.WithPurgeKeep(h.rng.Uint64()%3)); err != nil {
+			h.t.Fatalf("purge subject: %v", err)
+		}
+	case op == 1:
+		if err := s.Purge(ctx); err != nil {
+			h.t.Fatalf("purge: %v", err)
+		}
+	case op == 2:
+		if err := h.e.js.DeleteStream(ctx, h.e.stream); err != nil {
+			h.t.Fatalf("delete: %v", err)
+		}
+		if _, err := h.e.js.CreateStream(ctx, h.cfg); err != nil {
+			h.t.Fatalf("recreate: %v", err)
+		}
+		h.published = map[uint64]string{}
+		h.mustStop = true
+		h.t.Log("recreated the stream")
+	case op == 3 && file:
+		h.snap = h.e.backup()
+		h.snapLast = h.e.info().State.LastSeq
+		h.snapPub = map[uint64]string{}
+		for seq, p := range h.published {
+			if seq <= h.snapLast {
+				h.snapPub[seq] = p
+			}
+		}
+	case op == 4 && file && h.snap != nil:
+		h.e.restore(h.snap)
+		h.published = maps.Clone(h.snapPub)
+		if h.boundary > h.snapLast {
+			h.mustStop = true
+		}
+		h.t.Logf("restored to the snapshot at last seq %d (boundary %d)", h.snapLast, h.boundary)
+	default:
+		h.publish(h.e.subj)
+	}
+}
+
+// sentinel publishes a message to the subject and requires the source to
+// return it (checking every record on the way) or to stop.
+func (h *history) sentinel() bool {
+	h.t.Helper()
+	seq := h.e.pub(h.e.subj, "sentinel")
+	h.published[seq] = "sentinel"
+	for range 5 {
+		if !h.read() {
+			return false
+		}
+		if h.boundary >= seq && !h.mustStop {
+			return true
+		}
+	}
+	h.t.Fatalf("no skipped tail: the sentinel at seq %d was never returned and the source did not stop", seq)
+
+	return false
 }
 
 func (h *history) publish(subject string) {
@@ -176,6 +284,7 @@ func (h *history) open() bool {
 	h.pending = nil
 	h.boundary = 0
 	if h.stored == nil {
+		h.mustStop = false // a new pipeline starts over
 		// No stored position: a new pipeline starts at the stream's first
 		// message (deliverPolicy all). Messages removed before that were
 		// never part of this pipeline's history.
@@ -219,6 +328,10 @@ func (h *history) read() bool {
 			h.t.Fatal(perr)
 		}
 		seq := p.pos.StreamSeq
+		if h.mustStop {
+			h.t.Fatalf("replaced stream: returned seq %d after the stream was recreated or restored behind "+
+				"this run, and the source did not stop", seq)
+		}
 		if seq <= h.boundary {
 			h.t.Fatalf("ordering: returned seq %d after %d", seq, h.boundary)
 		}

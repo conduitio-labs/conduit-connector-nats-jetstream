@@ -56,6 +56,11 @@ type Config struct {
 	// and nothing else. Remove it once the pipeline has read past it.
 	AcceptFrontier string `json:"acceptFrontier"`
 
+	// FetchBatchSize is the most messages one fetch returns. The source checks
+	// the stream once per fetch, whatever its size, so a larger batch costs
+	// less per record. It does not change what is checked.
+	FetchBatchSize int `json:"fetchBatchSize" validate:"greater-than=0" default:"1000"`
+
 	// Durable is deprecated. It is used only to find the consumer connector
 	// v0.3.x created under this name, to convert a v0.3.x position exactly.
 	// The source keeps no consumer of its own.

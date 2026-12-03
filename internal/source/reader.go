@@ -57,7 +57,18 @@ func newOrderedReader(stream jetstream.Stream, subject string, start uint64) *or
 	return &orderedReader{stream: stream, subject: subject, next: start}
 }
 
+// reset drops the consumer (deleting it best effort, so repeated resets do
+// not pile up consumers until their inactive threshold) and starts again
+// after the last message returned.
 func (r *orderedReader) reset() {
+	// Short bound: reset holds the reader's lock, and on a lost connection
+	// the delete cannot succeed anyway (the server then drops the consumer
+	// at its inactive threshold).
+	if r.cons != nil && r.cons.CachedInfo() != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = r.stream.DeleteConsumer(ctx, r.cons.CachedInfo().Name)
+		cancel()
+	}
 	r.cons = nil
 	r.lastConsSeq = 0
 }
@@ -95,7 +106,15 @@ func (r *orderedReader) fetch(ctx context.Context, batch int, wait time.Duration
 	if err := r.ensure(ctx); err != nil {
 		return nil, err
 	}
-	mb, err := r.cons.Fetch(batch, jetstream.FetchMaxWait(wait))
+	var (
+		mb  jetstream.MessageBatch
+		err error
+	)
+	if wait <= 0 {
+		mb, err = r.cons.FetchNoWait(batch)
+	} else {
+		mb, err = r.cons.Fetch(batch, jetstream.FetchMaxWait(wait))
+	}
 	if err != nil {
 		r.reset()
 		if errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrConsumerDeleted) {

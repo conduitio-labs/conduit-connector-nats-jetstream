@@ -62,7 +62,8 @@ func revokeEnv(t *testing.T) *env {
 // reloads the server.
 func setRevokePermissions(t *testing.T, which string) {
 	t.Helper()
-	docker(t, "exec", "test-natsrevoke-1", "sh", "-c", "cp /etc/nats/"+which+".conf /tmp/nats.conf && kill -HUP 1")
+	c := containerFor(t, "nats://127.0.0.1:4226")
+	docker(t, "exec", c, "sh", "-c", "cp /etc/nats/"+which+".conf /tmp/nats.conf && kill -HUP 1")
 	time.Sleep(time.Second) // reload is asynchronous
 }
 
@@ -121,7 +122,7 @@ func (s *syncBuffer) String() string {
 // advisories published while disconnected are not received.
 func TestRead_AdvisoryReconnectLogsGap(t *testing.T) {
 	e := newEnv(t, targets[0], nil)
-	c := needContainer(t, e)
+	c := containerFor(t, e.tgt.url)
 	buf := &syncBuffer{}
 	logger := zerolog.New(buf)
 	ctx := logger.WithContext(context.Background())

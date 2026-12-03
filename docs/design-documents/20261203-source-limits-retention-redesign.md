@@ -770,6 +770,61 @@ Written in as proposed. Each needs DeVaris's written decision on this PR.
 5. **Advisory hardening**: adopt or not. If adopted, decide whether a missing advisory permission fails closed or
    only disables the hardening.
 
+## Addendum (2026-12-03): review of the implementation (#218)
+
+This section changes the design. The sections above are kept as they were approved; where they disagree with
+this section, this section holds.
+
+### Mirrored and sourced streams are refused
+
+The failure-mode row "Reading a mirror or sourced stream whose origin is purged or recreated" expected the mirror
+never to move backwards. The review of #218 (issuecomment-7395078248) verified otherwise on NATS 2.9.25 and 2.10.20
+with file storage: origin `O` holds `old1..old5`, mirror `M` holds all five; `O` is deleted, created again and gets
+`new1..new7`; `M` then holds `old1..old5, new6, new7` with `first=1 last=7`, `Created` unchanged, no deleted
+sequences and mirror lag 0. `new1..new5` are dropped because they reuse sequences `M` already holds. `M`'s own
+history is consistent, so no check on `M` can see the loss.
+
+Decision: `checkStreamConfig` refuses any stream whose configuration has `mirror` or `sources`, with
+`nats.stream.mirror_unsupported`, before anything is read (guard `mirror-refused`, test `TestOpen_MirrorRefused`).
+Sourced streams are refused on the same grounds: a source also tracks the origin by sequence, and
+`TestCopy_OriginRecreatedDropsMessages` records what each server does to a mirror and to a sourcing stream after
+the origin is recreated. The fail-closed interim the reviewer offered (read the origin's `Created` on every verify)
+was not taken: it needs read access to the origin, adds a round trip per fetch, and an origin in another account
+or domain cannot be read at all.
+
+Consequences: the `retention_unsupported` fix text for interest streams no longer suggests reading a mirror; it
+says to publish the subject to a limits stream as well and read that. The README, the error-code table and the
+runbook say the same. The supported-streams list gains "no mirrors and no sourced streams".
+
+### Fetch batch
+
+The fetch batch becomes the `fetchBatchSize` setting, default 1000 (was a constant 100). `verify` runs once per
+fetch and costs four round trips whatever the batch size; the proof does not depend on the batch size, because
+`verify` covers every message of a fetch before any of them is returned. After a fetch that returned a full batch, the
+next fetch does not wait to fill its batch (it takes what the consumer has now); this changes only how long a fetch
+waits, not what `verify` checks. The check order is unchanged. The benchmark (`docs/benchmarks/verify-overhead.md`) now
+builds the same records in its baseline as the source does, so it measures `verify` alone.
+
+### Reader
+
+On a reset the ordered reader deletes the consumer it drops (best effort) instead of leaving it to the 5-minute
+inactive threshold, so repeated gaps do not pile up consumers.
+
+### Property test
+
+The generator now also produces subject purges with keep, full purges, stream recreates, and snapshots and
+restores (file storage only: memory streams cannot be snapshotted, "snapshot failed: no impl", and a file snapshot
+cannot be restored as a memory stream). Added properties: a sentinel published after every restart and at the end
+of each history must be returned (or the source must stop), which catches a skipped tail; and after a recreate, or a
+restore to a snapshot older than a record the run returned, the source must stop before returning another record.
+Messages a restore destroys before the source returned them are the accepted restore residual and are dropped
+from the oracle.
+
+### Memory-storage server restart
+
+A server restart loses memory streams. `TestRead_ServerRestart` now runs on memory targets too and requires a
+coded stop (`stream_not_found` or `recreated`).
+
 ## Related
 
 - #211 (SDK v0.18.1 migration), #212, #213, #216 (superseded), #214 (reconnect handler: obsolete with the ordered
