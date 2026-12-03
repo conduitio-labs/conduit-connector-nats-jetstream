@@ -12,18 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package nats implements NATS JetStream connector for Conduit.
-// It provides both, a source and a destination NATS JetStream connector.
+//go:generate conn-sdk-cli specgen
+
 package nats
 
 import (
+	_ "embed"
+
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/internal/destination"
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/internal/source"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
+//go:embed connector.yaml
+var specs string
+
+// version is set during the build process (i.e. the Makefile).
+// Default version matches default from runtime/debug.
+var version = "(devel)"
+
+// Connector combines all constructors for each plugin into one sdk.Connector.
 var Connector = sdk.Connector{
-	NewSpecification: Specification,
+	NewSpecification: sdk.YAMLSpecification(specs, version),
 	NewSource:        source.NewSource,
 	NewDestination:   destination.NewDestination,
 }

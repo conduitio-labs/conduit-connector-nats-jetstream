@@ -19,6 +19,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/conduitio-labs/conduit-connector-nats-jetstream/test"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/matryer/is"
 
@@ -53,7 +54,7 @@ func TestDestination_Configure(t *testing.T) {
 					"retryWait": "-5s",
 				},
 			},
-			expectedErr: "RetryWait can't be a negative value",
+			expectedErr: "config invalid: RetryWait can't be a negative value",
 		},
 	}
 
@@ -62,7 +63,7 @@ func TestDestination_Configure(t *testing.T) {
 			is := is.New(t)
 			d := &Destination{}
 
-			err := d.Configure(context.Background(), tt.args.cfg)
+			err := test.ConfigureDestination(context.Background(), d, tt.args.cfg)
 			if tt.expectedErr == "" {
 				is.NoErr(err)
 			} else {

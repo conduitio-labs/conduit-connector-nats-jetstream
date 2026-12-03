@@ -12,16 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:generate paramgen -output=paramgen.go Config
-
 package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/config"
-	commonscfg "github.com/conduitio/conduit-commons/config"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
@@ -34,6 +32,7 @@ const (
 
 // Config holds source specific configurable values.
 type Config struct {
+	sdk.DefaultSourceMiddleware
 	config.Config
 
 	// BufferSize is a buffer size for consumed messages.
@@ -53,28 +52,28 @@ type Config struct {
 	AckPolicy string `json:"ackPolicy" validate:"inclusion=explicit|none|all" default:"explicit"`
 }
 
-func ParseConfig(ctx context.Context, cfg commonscfg.Config, parameters commonscfg.Parameters) (Config, error) {
+// Validate is called by the SDK after the configuration is decoded. It fills
+// in the defaults that cannot be expressed as static `default` tags (the
+// connection name and a generated consumer name) and validates the result.
+// The defaults are the ones the connector applied before the SDK v0.13 config
+// API: an unset durable gets a random name, and an unset deliver subject is
+// derived from that random name, not from a user-supplied durable.
+func (c *Config) Validate(ctx context.Context) error {
 	durable := "conduit-connector-nats-jetstream-" + uuid.NewString()
-	// set defaults
-	parsedCfg := Config{
-		Config: config.Config{
-			ConnectionName: sdk.ConnectorIDFromContext(ctx),
-		},
-		Durable:        durable,
-		DeliverSubject: fmt.Sprintf("%s.%s", durable, defaultDeliverSubjectSuffix),
+	if c.ConnectionName == "" {
+		c.ConnectionName = sdk.ConnectorIDFromContext(ctx)
+	}
+	if c.Durable == "" {
+		c.Durable = durable
+	}
+	if c.DeliverSubject == "" {
+		c.DeliverSubject = fmt.Sprintf("%s.%s", durable, defaultDeliverSubjectSuffix)
 	}
 
-	err := sdk.Util.ParseConfig(ctx, cfg, &parsedCfg, parameters)
-	if err != nil {
-		return Config{}, err
-	}
-
-	err = parsedCfg.Validate()
-	if err != nil {
-		return Config{}, err
-	}
-
-	return parsedCfg, nil
+	return errors.Join(
+		c.DefaultSourceMiddleware.Validate(ctx),
+		c.Config.Validate(),
+	)
 }
 
 func (c Config) NATSDeliverPolicy() nats.DeliverPolicy {
