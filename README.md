@@ -58,6 +58,10 @@ Alternatively, reset the pipeline's position and choose `deliverPolicy`.
 
 Do not downgrade to v0.3.x after a pipeline has written v2 positions: v0.3.x cannot read them and would start from `deliverPolicy`.
 
+### Interest-retention streams
+
+The source deletes its consumer when the pipeline stops. On a stream with `interest` retention, messages published while no consumer exists are discarded by the server, so they are lost for this pipeline. The source detects the gap at the next start and stops with `nats.stream.truncated` (or `nats.position.unverifiable`), but it cannot recover the messages. Use `limits` retention, or keep another consumer on the stream, if the pipeline must not lose messages while stopped.
+
 ### Error codes
 
 Errors returned when the source starts carry a stable code at the start of the message. The source checks the stream against the position at every start and stops, rather than continue, when it cannot tell that no record would be skipped.
@@ -70,7 +74,7 @@ Errors returned when the source starts carry a stable code at the start of the m
 | `allowUnverifiedPosition`  | Start even when the message at the position no longer exists (removed by retention, a work-queue stream or a delete), so the stream cannot be verified to be the one the position was read from. If the stream was restored from a backup, records may be skipped. See `nats.position.unverifiable` under [Error codes](#error-codes). | false    | `false`                            |
 | `nats.position.unverifiable` | The message at the position's sequence no longer exists (removed by retention, a work-queue stream or a delete), so the source cannot verify that the stream is the one the position was read from. A stream restored from a backup looks the same, and resuming it could skip records. | If the stream was not replaced or restored since the pipeline stopped, set `allowUnverifiedPosition` to `true`. Work-queue streams remove every acked message, so they always need it. Otherwise find out whether records were lost and reset the pipeline position. |
 | `nats.stream.recreated` | The stream is not the one the position was read from: it was deleted and created again (new creation time), it ends before the position, or the message at the position's sequence is a different message (a restore from a backup that reuses sequences). Resuming would skip records. | Find out whether records were lost (for example whether a restore dropped messages that were never read), then reset the pipeline position. |
-| `nats.stream.truncated` | Messages after the position were removed (purged, or aged out by the stream's limits) before the source read them. | Find out whether records were lost. On a stream with several subjects, the removed messages may all belong to other subjects while this subject was idle: then set `allowStreamGap` to `true` to start at the first message left, or reset the pipeline position. If the message at the position was removed too, the source also needs `allowUnverifiedPosition`. |
+| `nats.stream.truncated` | Messages after the position were removed (purged, aged out by the stream's limits, or discarded by interest retention) before the source read them. | Find out whether records were lost. On a stream with several subjects, the removed messages may all belong to other subjects while this subject was idle: then set `allowStreamGap` to `true` to start at the first message left, or reset the pipeline position. If the message at the position was removed too, the source also needs `allowUnverifiedPosition`. |
 | `nats.position.version` | The position has a format version this connector does not know (written by a newer version). | Upgrade the connector to the version that wrote it. |
 | `nats.position.invalid` | The position cannot be parsed. | Reset the pipeline position. |
 

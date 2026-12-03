@@ -427,7 +427,9 @@ func checkStream(
 	name := info.Config.Name
 	fix := "check whether records were lost; reset the pipeline position to read the stream from the start"
 
-	// guard: stream-recreated tests=TestSource_Open_RecreatedStream
+	// The only check that tells a recreated stream apart when the message at
+	// the position is gone, so allowUnverifiedPosition cannot cover it.
+	// guard: stream-recreated tests=TestSource_Open_RecreatedStream_AllowUnverifiedPosition
 	if !info.Created.Equal(pos.StreamCreated) {
 		return newCodedError(CodeStreamRecreated,
 			fmt.Sprintf("stream %q was created at %s, but the position was read from a stream created at %s: "+
@@ -468,7 +470,8 @@ func checkStream(
 		if !params.AllowStreamGap {
 			return newCodedError(CodeStreamTruncated,
 				fmt.Sprintf("stream %q starts at sequence %d, but the next record to read is at sequence %d: "+
-					"messages were removed (purged or aged out) before they were read",
+					"messages were removed (purged, aged out, or discarded by interest retention while the "+
+					"source's consumer did not exist) before they were read",
 					name, info.State.FirstSeq, pos.StreamSeq+1),
 				"check whether records were lost (on a stream with several subjects the removed messages may "+
 					"belong to other subjects); set allowStreamGap to true to continue from the first message "+
@@ -544,8 +547,8 @@ func (i *Iterator) messageToRecord(msg *nats.Msg) (opencdc.Record, error) {
 func (i *Iterator) getMessagePosition(metadata *nats.MsgMetadata) (opencdc.Position, error) {
 	position := position{
 		StreamSeq:     metadata.Sequence.Stream,
-		StreamCreated: i.streamCreated,
-		MsgTime:       metadata.Timestamp,
+		StreamCreated: i.streamCreated.UTC(),
+		MsgTime:       metadata.Timestamp.UTC(),
 	}
 
 	sdkPosition, err := position.marshalSDKPosition()

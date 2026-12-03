@@ -253,3 +253,33 @@ func TestSource_Open_PositionMessageRemovedByRetention(t *testing.T) {
 	_, err := f.open(t, last, nil)
 	expectCode(t, err, CodePositionUnverifiable)
 }
+
+// TestSource_Open_RecreatedStream_AllowUnverifiedPosition covers a recreated
+// stream where the message at the position's sequence was removed, with
+// allowUnverifiedPosition set. The opt-in accepts an unverifiable position on
+// the same stream; it must not accept a different stream. Only the creation
+// time tells them apart here: without that check the source opened and
+// skipped the new stream's first records.
+func TestSource_Open_RecreatedStream_AllowUnverifiedPosition(t *testing.T) {
+	f := newResumeFixture(t)
+	f.publish(t, 1, 5)
+	last := readAndAck(t, f, 5) // stream_seq 5
+
+	js, err := f.conn.JetStream()
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	if err := js.DeleteStream(f.stream); err != nil {
+		t.Fatalf("delete stream: %v", err)
+	}
+	if _, err := js.AddStream(&nats.StreamConfig{Name: f.stream, Subjects: []string{f.subject}}); err != nil {
+		t.Fatalf("recreate stream: %v", err)
+	}
+	f.publish(t, 101, 8) // sequences 1..8
+	if err := js.DeleteMsg(f.stream, 5); err != nil {
+		t.Fatalf("delete message 5: %v", err)
+	}
+
+	_, err = f.open(t, last, map[string]string{"allowUnverifiedPosition": "true"})
+	expectCode(t, err, CodeStreamRecreated)
+}
