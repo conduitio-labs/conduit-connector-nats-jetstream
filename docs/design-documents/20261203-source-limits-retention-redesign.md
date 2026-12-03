@@ -1,6 +1,7 @@
 # Source redesign: limits retention, Conduit's position as the only state
 
-Status: proposed, 2026-12-03; revised after reviews @ 632d109, @ 3ed2eb3 and @ bf3452f. Decision: DeVaris, 2026-12-03
+Status: proposed, 2026-12-03; revised after reviews @ 632d109, @ 3ed2eb3, @ bf3452f and @ d02df0f. Decision: DeVaris,
+2026-12-03
 ("Option A").
 It supersedes the approach of the pull requests 211, 212, 213 and 216, which are closed when the implementation PR
 opens. Roadmap: Conduit v0.23, "NATS JetStream source and destination (certified from labs `nats-jetstream`)", planned
@@ -136,149 +137,240 @@ still runs it, so a change to an idle stream is seen within one fetch wait. Its 
 - `F`;
 - `last`, the last record returned (the stored position until then);
 - the fetch's records `r1..rk` (possibly none);
-- one `StreamInfo` with deleted details;
-- one `GetMsg(F.seq)`;
-- one `GetLastMsgForSubject(subject)`.
+- three server reads, **in this order**:
+  1. `A = StreamInfo`;
+  2. `g`, the last message of the subject filter;
+  3. `B = StreamInfo` (with deleted details);
+- one read of the message at `F.seq`.
+
+**Leader reads.** nats.go's `GetMsg` and `GetLastMsgForSubject` switch to `DIRECT.GET` when the stream has
+`AllowDirect` (nats.go v1.48.0 `jetstream/stream.go:539`), and any replica may answer a direct get, including a
+lagging follower. `g` and the message at `F.seq` are therefore read with the leader-served
+`$JS.API.STREAM.MSG.GET.<stream>` API (`last_by_subj` for `g`, `seq` for `F`), never with a direct get.
+`StreamInfo` is served by the leader. Test: an R3 case in `TestRead_LeaderStepdown` with `AllowDirect` on.
 
 Every failure is closed. The checks, in order:
 
 | # | Check | Error |
 | --- | --- | --- |
-| 1 | `Created == stream_created`; retention, per-subject limits and subject binding as at Open | `nats.stream.recreated`; the Open codes |
-| 2 | Identity: the message at `F.seq` exists with time `F.time`, **or** the stream aged out empty exactly at `F` (`LastSeq == F.seq` and `LastTime == F.time`) | the message exists with another time, or `LastSeq < F.seq`: `nats.stream.recreated`. It is gone and the stream has moved on: `nats.position.unverifiable` |
-| 3 | Coverage: in `(F.seq, r1.seq)` and between consecutive records, no sequence was removed that the source did not deliver. A removal is `FirstSeq` passing into the range, or a deleted sequence in it | `nats.stream.truncated` |
+| 1 | In both `A` and `B`, `Created == stream_created`; retention, per-subject limits and subject binding as at Open | `nats.stream.recreated`; the Open codes |
+| 2 | Identity: the message at `F.seq` exists with time `F.time`, **or** the stream aged out empty exactly at `F` (`B.LastSeq == F.seq` and `B.LastTime == F.time`) | the message exists with another time, or `B.LastSeq < F.seq`: `nats.stream.recreated`. It is gone and the stream has moved on: `nats.position.unverifiable` |
+| 3 | Coverage, read from `B`: no sequence the source did not deliver was removed in `(F.seq, r1.seq)` or between consecutive records. When `advance` will move `F` to `A.LastSeq` (below), the same holds over `(F.seq, A.LastSeq]`. A removal is `B.FirstSeq` passing into the range, or a deleted sequence of `B` inside it | `nats.stream.truncated` |
 
-Then `advance`. Let `g = GetLastMsgForSubject(subject)`, the newest message of the subject now in the stream:
+Then `advance`:
 
-- If there is no `g`, or `g.seq ≤ rk.seq` (`last.stream_seq` for an empty fetch), the stream holds no undelivered
-  message of the subject. Check 3 also ran over `(F.seq, LastSeq]` minus delivered sequences. So set
-  `F = (LastSeq, LastTime)`.
+- If there is no `g`, or `g.seq ≤ rk.seq` (`last.stream_seq` for an empty fetch), set `F = (A.LastSeq,
+  A.LastTime)`.
 - Otherwise, if the fetch returned records, set `F = (rk.seq, rk.msg_time)`. Otherwise `F` is unchanged.
 
-Why this is sound and why the earlier problems go away:
+**Why the order makes `advance` safe** (review @ d02df0f, must-fix A). Let `t_A < t_g < t_B` be the times of the
+three reads, and let `m` be a subject message with `last < m.seq ≤ A.LastSeq` that the source did not deliver.
+
+- `m` existed at `t_A`, because `A.LastSeq ≥ m.seq` and sequences are assigned in order.
+- If `m` still existed at `t_g`, then `g.seq ≥ m.seq > last`, and `advance` does not move `F` past it.
+- If `m` was removed between `t_A` and `t_g`, `B`, read after the removal, shows it: as `B.FirstSeq > m.seq` or as
+  a deleted sequence. Check 3 then fails over `(F.seq, A.LastSeq]`.
+- A subject message published after `t_A` has `seq > A.LastSeq`, and `F` never moves past `A.LastSeq`.
+
+Both interleavings from the review are covered:
+
+- delete between the two calls: `m@3` deleted after `A`, so `g ≤ last`, `B` shows 3 deleted and check 3 fails;
+- publish between the calls: the new message is above `A.LastSeq`, so `F` stays below it.
+
+`B`'s deleted list can lose an entry only to `FirstSeq` moving past it, and that also shows as a removal. Tests:
+`TestRead_AdvanceRace_DeleteBetweenCalls` and `TestRead_AdvanceRace_PublishBetweenCalls`. They inject a delete or a
+publish between the reads through a test hook in `verify`. The property test models each server read as its own
+step, with publishes and removals generated between steps.
+
+Why this is sound overall:
 
 - **Truncation means one thing.** "A message of the subject that the source needed and never delivered was removed."
-  Check 3 looks only at `(F.seq, …)`. Coverage guarantees that nothing at or below `F.seq` is missing. A sequence
-  removed above `F` that the source did not deliver could be the subject's, and the source cannot see a removed
-  message's subject, so it stops.
-- **Quiet subjects no longer trip truncation while running** (review @ bf3452f, item 3). When the subject has
-  nothing undelivered, `F` advances to the stream's `LastSeq` on every fetch, including empty ones. Other subjects'
-  messages that age out later sit below `F` and are never examined. The review's probe was a multi-subject
-  `MaxAge` 2s stream, `Q.a` quiet for 4 s while `Q.b` published, then `Q.a@42`. The jump `1 → 42` is checked only
-  above the frontier, which is at most one fetch interval old, so the probe passes. A subject message published
-  and removed between two fetches still shows: by age, as `FirstSeq` passing `F.seq + 1`, which can only happen
-  when `MaxAge` is shorter than the fetch interval and deserves to stop; by delete, as a deleted sequence above
-  `F`. Test: `TestRead_QuietSubject_NoFalseTruncation`, with a guard on `advance`.
-- **Identity while running.** `F` is at most one fetch interval old, so its message is still there unless
-  `MaxAge` is shorter than the fetch interval. The aged-out-empty equality covers a fully idle stream.
-- **Restore while caught up and idle** (review @ 3ed2eb3, confirmed fixed). The empty fetches' `verify` sees
-  either `LastSeq < F.seq` or a different message at `F.seq`, and stops before any record of the new history.
-  Tests: `TestRead_StreamRestoredWhileIdle`, `TestRead_StreamRestoredWhileIdle_FastPublish`.
-- **Recreate or restore while running.** `Created` (check 1) or the message at `F` (check 2). Tests:
-  `TestRead_StreamRecreatedWhileRunning`, `TestRead_StreamRestoredWhileRunning`.
-- **No reset detection needed.** `verify` runs on every fetch whether or not the ordered consumer reset.
-- **No `LastTime` regression check.** Message timestamps come from the leader's clock, so an R3 leader change with
-  clock skew can give a newer message an earlier time. Restores are already caught by `LastSeq < F.seq` and by the
-  message time at `F.seq`, so `LastTime` is compared only for equality, in the aged-out-empty case. This is
-  exercised in `TestRead_LeaderStepdown`.
+  Check 3 looks only above `F`. Coverage guarantees that nothing at or below `F` is missing. A sequence removed above
+  `F` that the source did not deliver could be the subject's, and the source cannot see a removed message's
+  subject, so it stops.
+- **Quiet subjects do not trip truncation while running** (confirmed @ d02df0f). When the subject has nothing
+  undelivered, `F` advances to `A.LastSeq` on every fetch, including empty ones. Other subjects' age-out stays
+  below `F`. Test: `TestRead_QuietSubject_NoFalseTruncation`, with a guard on `advance`.
+- **Identity while running.** `F` is at most one fetch interval old. The aged-out-empty equality covers a fully
+  idle stream.
+- **Restore while caught up and idle** (confirmed @ d02df0f), and **recreate or restore while running after the
+  fetch has passed the destroyed messages**: check 1 or check 2. Tests:
+  - `TestRead_StreamRestoredWhileIdle` and `TestRead_StreamRestoredWhileIdle_FastPublish`;
+  - `TestRead_StreamRecreatedWhileRunning` and `TestRead_StreamRestoredWhileRunning`.
+
+  A restore that destroys messages the source has not fetched yet is the Known undetectable case below.
+- **No reset detection and no `LastTime` regression check.** `verify` runs on every fetch. `LastTime` is compared
+  only for equality (the aged-out-empty case), because an R3 leader change with clock skew can give a newer
+  message an earlier time.
 - **Ack-ahead cannot occur.** On a limits stream an ack removes nothing, and `F` and the resume point come only
   from Conduit's stored position.
-- **Empty streams** report `deleted=[0]` on both servers. That is harmless to check 3, and the property-test
-  generator includes it.
-- **Premise to verify** (not yet probed): `GetLastMsgForSubject` with the configured filter, including wildcard
-  filters, on 2.9.25 and 2.10.20. If a server does not support the filter form, `advance` only moves `F` to
-  delivered records. That is still sound, but quiet subjects would then trip truncation, so such a filter is
-  refused at Open rather than run in that mode. Test: `TestOpen_LastMsgForSubject_FilterForms`.
+- **Empty streams** report `deleted=[0]` on both servers. That is harmless, and the generator includes it.
+- **Wildcard filters** (verified in the review on both servers, direct and non-direct get): the last message of
+  a filter is the newest message of any matching subject, which is what `advance` needs. Regression test:
+  `TestOpen_LastMsgForSubject_FilterForms`.
 
 ### Restart after a quiet period, and the one-shot acceptance
 
 At Open, `F` is the frontier stored with the last record, and nothing advanced it while the pipeline was stopped.
-If the subject was quiet longer than `MaxAge` while other subjects kept publishing, the message at `F.seq` has aged
-out: check 2 gives `nats.position.unverifiable`. Check 3 may also find removals above `F` that belonged to other
-subjects. While stopped, neither can be proven: a restore keeps `Created`, and the source saw nothing. So the source
-fails closed. The error names:
+If the subject was quiet for longer than `MaxAge` while other subjects kept publishing, check 2 gives
+`nats.position.unverifiable`, and check 3 may report removals above `F` that belonged to other subjects. While
+stopped, neither can be proven, so the source fails closed. On such a stream this happens on **every** restart that
+follows a quiet period longer than `MaxAge`, and the README says so. The README also says that a `MaxAge` longer
+than the subject's longest expected quiet period plus downtime avoids it.
+
+The error shows exactly what would be waived:
 
 - the stored `F`;
-- `FirstSeq`;
-- the stream's `MaxAge`;
-- the stream's current `LastSeq@LastTime` as a token.
+- `T = <B.LastSeq>@<B.LastTime>`, the stream's last message;
+- the **missing set** `M`: every sequence in `(F.seq, T.seq]` that is removed (below `B.FirstSeq`, or in `B`'s
+  deleted list) and that no record of the source returned. It is printed as ranges.
 
-The operator accepts with `acceptFrontier: "<LastSeq>@<LastTime>"`, copied from the error. This is the only
-acceptance setting; `allowStreamGap` and `allowUnverifiedPosition` are gone. It is an operator-supplied `F`:
+The token is `T` plus `M`. `M` is printed in full when short, or as `sha256:<hex>` of its canonical range list
+when it is longer than a fixed limit, with the ranges in the log line:
 
-- At Open, if the stored position fails check 2 or 3, the source applies the token only when the stream's message
-  at the token's sequence exists with the token's time (or the stream aged out empty exactly there). It then sets
-  `F` to the token, logs the acceptance and the waived range `(stored F.seq, token seq]` at error level, and
-  continues. Messages of the subject that still exist after the stored position are delivered. Only removals at or
-  below the token are waived. Anything above it is still checked.
-- **Re-application is harmless, so it needs no durable consumption.** Restarts before the next stored record apply
-  the same token. Re-applying it requires the message at the token's sequence to be unchanged, which proves that
-  nothing up to the token was restored or recreated since the acceptance. If it was, check 2 fails against the
-  token's message with `recreated`. Gaps above the token are still checked, so re-application accepts nothing the
-  operator was not shown. The review's sequence is now caught:
-  1. the token is accepted;
-  2. `M@100` is delivered and not acked;
-  3. the process crashes;
-  4. the stream is restored from a snapshot taken before 100, and sequence 100 is reused;
-  5. at restart 2 the token's message (sequence ≥ 100) is rewritten or regressed, so the source fails with
-     `nats.stream.recreated`.
+```yaml
+acceptFrontier: "47@2026-12-03T16:01:50.853938050Z;missing=2-36"
+```
 
-  If the token's message has aged out instead, the source reports a new error with a new token.
-- After the next stored record, positions carry a frontier at or beyond the token, so the stored position no
-  longer fails and the token is not consulted. The README tells the operator to remove it.
-- Test: `TestOpen_AcceptFrontier`. It covers:
-  - a wrong token is refused;
-  - the right token is accepted, and only removals at or below it are waived;
-  - the review's restart-2 sequence fails with `recreated`;
-  - a stale token whose message aged out produces a new error.
+On applying a token, at this Open or any later one, all of the following must hold:
 
-Coordinator item 3 asks for the token to be consumed durably before anything is delivered. That needs state outside
-Conduit's position, which would be a second source of truth. Binding the token to the stream's own state gives the
-property that durable consumption was meant to give, namely that a token never accepts a later, different event.
-It does so with no extra state. If review prefers real durable consumption, the option is a NATS KV entry per
-pipeline written before the first delivery, and the doc would then have to justify that second store.
+- the stored position failed check 2 or 3;
+- the message at `T.seq` exists with time `T.time`, or the stream aged out empty exactly there;
+- the **current** missing set in `(F.seq, T.seq]` equals the token's `M` exactly.
 
-### Known undetectable case: restore to a snapshot taken after `F`, while stopped
+If any of these fails, the source fails closed with a new error and a new token. When they all hold, it sets
+`F = T`, logs the waived ranges at error level, and continues. Subject messages that still exist after the stored
+position are delivered. Removals above `T` are checked as usual.
 
-What is lost, precisely:
+This waives exactly the removals the operator was shown, and nothing else:
 
-- The pipeline stops at frontier `F`. Messages of the subject are published after `F`: `a_unread@11`.
-- The operator restores the stream from a snapshot taken after `F` but before those messages, then publishing
-  continues and reuses the sequences.
-- The restored stream is a consistent continuation of everything the source verified: it has the same `Created`,
-  the message at `F` is unchanged and nothing above `F` is missing from it.
-- The destroyed messages were never seen by the source. Open passes and delivers the new history. `a_unread@11` is
-  lost without an error.
+- **A later removal is never waived** (review @ d02df0f, item 3). Sequence of events:
+  1. The operator accepts `M = 2-36`, and `m@37` is delivered.
+  2. The process crashes before Conduit stores `m`.
+  3. `m` ages out.
+  4. At restart 2 the current missing set is `2-37 ≠ M`, so the source stops with a new error naming 37. The
+     operator sees that `m` is gone.
+- **A restore after acceptance is never waived**: it rewrites or regresses the message at `T`, so check 2 against
+  `T` fails with `recreated`. That covers the earlier review's restart-2 sequence.
+- **Age-out between acceptance and a crash** changes `M`. Re-applying the token after a crash therefore usually
+  needs a new token. That is fail-closed and shows the operator the new range each time.
+- After the next stored record, positions carry a frontier at or beyond `T`, and the token is no longer consulted.
+  The README tells the operator to remove it.
 
-Review probe on both servers:
+Test: `TestOpen_AcceptFrontier`. It covers:
 
-- `a1..a5` with position and `F` at 5, then `b6..b10`, then a backup;
-- `a_unread@11` and `b12`;
-- `rm` and restore (`last=10`), then `b'11 b'12`;
-- Open passes, and nothing is delivered after it.
+- a wrong `T` or `M` is refused;
+- the right token is accepted, and only `M` is waived;
+- the review's age-out restart 2 (`m@37`) fails with a new token naming 37;
+- a restore after acceptance fails with `recreated`;
+- the hash form for long missing sets.
 
-While running this is detected, because `F` advances past 11 before the restore and the restore then regresses or
-rewrites `F`'s message. The operator's restore is what destroyed the messages, for every reader. What the source
-fails to do is report it.
+No durable consumption is needed, because the token is bound to the stream's exact state, which records its use.
+Re-applying it can accept only the identical state, so it waives nothing new. If review still wants real durable
+consumption, the option is a NATS KV entry per pipeline written before the first delivery, which would be a second
+store to justify.
 
-This is a known silent path. It stays in the suite as an expected failure that asserts the silent loss:
-`TestOpen_RestoreAfterFrontier_ExpectedFailure`, in the pattern of the Postgres connector's `test/externalstate`.
-It is **not** resolved by this document. It needs DeVaris's written decision on this PR, choosing among:
+### Known undetectable case: a restore that destroys messages the source has not fetched
 
-1. **Operator restore procedure with a coded check.** Restoring a stream that a pipeline reads requires that
-   pipeline to acknowledge the restore. For example, the README procedure sets `acceptFrontier` to the restored
-   stream's state, and Open refuses a stream whose snapshot-restore advisory is newer than the stored position.
-   This needs a way to see that a restore happened while stopped. JetStream emits restore advisories
-   (`$JS.EVENT.ADVISORY.STREAM.RESTORE_COMPLETE.<stream>`), but a stopped source cannot receive them unless
-   something else records them, for example a stream that captures advisories, which would need an operator-created
-   advisory stream.
-2. **Wall-clock bound at Open.** Refuse when the stream's `LastTime` is older than the pipeline's stop time by more
-   than a bound, or when it is in the future. This catches some restores, but not one taken minutes before the
-   stop. It is a heuristic, not a proof.
-3. **Stream-level fingerprint.** A server-provided checksum or restore counter. JetStream exposes none that a
-   restore changes (`Created` survives), so this would need a NATS feature request.
-4. **Accept as documented operator responsibility.** A restore destroys messages for all readers, and the source
-   cannot see messages it never read. Under the October rules this needs DeVaris's explicit written acceptance.
+The statement, precisely:
+
+- Take a restore of the stream to a snapshot that contains the source's current frontier `F` (the stored `F` at
+  Open, or the in-memory `F` while running).
+- The snapshot lacks messages of the subject that were published after `F` and that the source has not fetched.
+- That restore is undetectable, while stopped and **while running**.
+- The restored stream is a consistent continuation of everything the source verified: the same `Created`, the
+  message at `F` unchanged, and nothing above `F` missing from it.
+- The destroyed messages are lost for every reader. The source fails to report it.
+
+The window is wide:
+
+- **While stopped**, the stored `F` is the last acknowledged record's frontier, not the newest verified state, so
+  the window covers the whole idle time before the stop and all the time stopped.
+- **While running**, it covers messages published since the last `verify` that advanced `F`, which is up to one
+  fetch wait. It is longer under Conduit backpressure, when the source is not fetching.
+
+Review probes on both servers:
+
+- **Stopped.** `a1..a5` with `F` at 5, `b6..b10`, backup, `a_unread@11`, `b12`, `rm` and restore (`last=10`), then
+  `b'11 b'12`. Open passes, and nothing is delivered after it.
+- **Running, no fetch between the steps.** Read `[a1..a5]` with `F=5`, backup (`last=5`), `a_unread@6`, `rm` and
+  restore, then `a_new@6`. Delivered: `[a_new@6]`, with every `verify` passing.
+
+Both variants stay in the suite as expected failures that assert the silent loss:
+`TestOpen_RestoreAfterFrontier_ExpectedFailure` and `TestRead_RestoreAfterFrontier_ExpectedFailure`, in the pattern
+of the Postgres connector's `test/externalstate`.
+
+No fail-closed decision point exists for this case. The source cannot tell a restored continuation from a real one,
+and refusing every Open is not an interim. So the October rule's fail-closed interim cannot be met, and this
+**needs DeVaris's explicit written decision on this PR**. The options:
+
+1. **Advisory detection (partial, proposed as hardening; detail below).** While running, subscribe to the stream's
+   restore and admin advisories and fail closed on any. That turns the running variant into a refusal whenever the
+   advisory arrives. It cannot cover the stopped variant unless an operator-created stream captures the
+   advisories, and it misses file-level restores.
+2. **Wall-clock bound.** Rejected (review): every idle stream has a `LastTime` before the stop time, so it trips on
+   normal restarts and trains operators to paste tokens.
+3. **Server fingerprint.** A stream incarnation or restore counter that a restore changes. It does not exist, and
+   `Created` survives a restore (verified). This is the only route to real detection. A draft feature request is
+   below; it is not filed.
+4. **Written acceptance.** Scoped to "a restore destroys these messages for every reader". Both expected-failure
+   variants stay in the suite, and the upstream request from 3 is filed and linked. The reviewer recommends this,
+   together with 1 as hardening.
+
+#### Proposed hardening: advisory detection (pending DeVaris)
+
+While the source runs, it subscribes to JetStream's advisories for its stream:
+
+- `$JS.EVENT.ADVISORY.STREAM.RESTORE_CREATE.<stream>` and `$JS.EVENT.ADVISORY.STREAM.RESTORE_COMPLETE.<stream>`;
+- `$JS.EVENT.ADVISORY.STREAM.DELETED.<stream>`, `.CREATED.<stream>` and `.UPDATED.<stream>`;
+- the API audit advisory `$JS.EVENT.ADVISORY.API`, filtered to requests that change the stream's contents:
+  `STREAM.PURGE.<stream>`, `STREAM.MSG.DELETE.<stream>` and `STREAM.RESTORE.<stream>`.
+
+On any of these for its stream, the source fails closed before returning another record, with
+`nats.stream.admin_event`. The error names the advisory and tells the operator to check for lost messages and to
+restart with a fresh `acceptFrontier` token if appropriate.
+
+Properties:
+
+- It is detection, not proof. A lost advisory, a file-level restore, or an event while the source is stopped or
+  disconnected is not seen. `verify` remains the safety mechanism. This only turns some silent cases, including the
+  running restore variant, into a refusal.
+- The subjects need account permission to subscribe to `$JS.EVENT.ADVISORY.>`. If the subscription is refused,
+  the source logs that the hardening is unavailable and continues. This is not a decision point that could skip,
+  duplicate or change records on its own: without it the source is exactly as safe as `verify` makes it. Whether to
+  require the permission instead (fail closed when it is missing) is part of the decision.
+- The premises are to verify on 2.9.25 and 2.10.20: which advisories each server emits for restore, purge and
+  message delete, and their subjects. Tests: `TestRead_AdvisoryRestore_FailsClosed`,
+  `TestRead_AdvisoryPurge_FailsClosed`, `TestRead_AdvisoryPermissionDenied`.
+
+#### Draft NATS feature request (not filed)
+
+> **Title:** JetStream: expose a stream incarnation / restore generation in StreamInfo
+>
+> **Problem.** A client that resumes reading a stream from a stored stream sequence cannot tell whether the
+> stream was restored from a snapshot since it last read. `StreamInfo.Created` is preserved by `nats stream restore`
+> (verified on 2.9.25 and 2.10.20), and after a restore new publishes reuse sequence numbers. A reader whose stored
+> position falls inside the restored snapshot sees a consistent stream and silently misses the messages that the
+> restore destroyed. They existed before the restore, sat above the snapshot's last sequence, and the reader had
+> not read them yet. Integration tools (CDC pipelines, connectors) need to detect this to report data loss instead
+> of continuing silently.
+>
+> **Proposal.** Add to `StreamInfo` (and to the stream state in snapshots) a value that changes on every restore and
+> on every stream (re)creation, and is otherwise stable for the stream's life. For example:
+>
+> - `incarnation`: a random ID or a monotonically increasing generation, assigned at create and re-assigned on
+>   restore; and/or
+>
+> - `restored`: the time and source of the last restore.
+>
+> It must survive server restarts, leader changes and scaling (it belongs to the stream's persisted state), and it
+> must differ after `stream rm` + `stream restore` even when the restore keeps `Created`.
+>
+> **Use.** A reader stores the incarnation with its position and refuses to resume when it differs, so a restore
+> becomes an explicit operator decision instead of silent loss.
+>
+> **Alternatives considered.** `Created` (kept by restore). Message timestamps (consistent after a restore that
+> contains the reader's position). Restore advisories (not seen by a reader that was stopped during the restore).
 
 ### Reading while running
 
@@ -301,8 +393,9 @@ running recreate or restore is dangerous, and why `verify` runs on every fetch. 
   `nats.stream.truncated`. Per-subject-limit streams are refused, and age-out lands below `F` (see `advance`), so in
   normal operation only an operator's destructive action triggers this. The operator then accepts it with the
   one-shot `acceptFrontier` token. No standing flag exists.
-- **Cost.** Per fetch, empty fetches included: one `StreamInfo` with deleted details, one `GetMsg(F.seq)` and one
-  `GetLastMsgForSubject` (about one round per fetch wait while idle). Deleted details grow with the stream's
+- **Cost.** Per fetch, empty fetches included: two `StreamInfo` (one with deleted details), one leader read of the
+  message at `F.seq` and one leader `last_by_subj` read (about one round per fetch wait while idle). Deleted details
+  grow with the stream's
   interior deletes. The benchi measurement before certification includes a stream with many interior deletes,
   left by a subject-filtered purge.
 
@@ -336,7 +429,7 @@ an expected failure.
 | Restored from a snapshot while running (`Created` kept) | `LastSeq < F.seq` or a different message at `F.seq`: `nats.stream.recreated` | `TestRead_StreamRestoredWhileRunning` |
 | Restored while caught up and idle (the consumer resets to consumer sequence 1 before its first delivery) | empty-fetch `verify` (`LastSeq < F.seq`) or the first fetch with records (message at `F.seq` differs): `nats.stream.recreated`, before any record of the new history | `TestRead_StreamRestoredWhileIdle`, `TestRead_StreamRestoredWhileIdle_FastPublish` |
 | Quiet subject on a multi-subject `MaxAge` stream, while running (resets included) | `F` advances to `LastSeq` while the subject has nothing undelivered; no `truncated`, no `unverifiable` | `TestRead_QuietSubject_NoFalseTruncation`, `TestRead_QuietSubject_ResetsAndRestarts` |
-| Quiet subject longer than `MaxAge`, restart | `nats.position.unverifiable` (and possibly `truncated` above `F`); one-shot `acceptFrontier` token bound to the stream state | `TestOpen_QuietSubjectAgedOut`, `TestOpen_AcceptFrontier` |
+| Quiet subject longer than `MaxAge`, restart | `nats.position.unverifiable` (and possibly `truncated` above `F`); one-shot `acceptFrontier` token naming `T` and the exact missing set | `TestOpen_QuietSubjectAgedOut`, `TestOpen_AcceptFrontier` |
 | Recreated, same name (new creation time, sequences restart) | `nats.stream.recreated` | `TestOpen_StreamRecreated`, with the message at the position deleted too: `TestOpen_StreamRecreated_PositionMessageGone` |
 | Restored from a snapshot taken before the position, new messages reuse sequences | `nats.stream.recreated` (message time) | `TestOpen_StreamRestored` (snapshot/restore through `$JS.API`) |
 | Restored from an older snapshot, nothing published since | `nats.stream.recreated` (last sequence) | `TestOpen_PositionPastLastSeq` |
@@ -352,7 +445,10 @@ an expected failure.
 | `max_msgs_per_subject` with `discard new` | the publisher is refused when the subject is full; the source is unaffected and delivers what is stored | `TestRead_DiscardNewPerSubject` |
 | `max_msgs_per_subject` with `discard old` | refused at Open and on every fetch: `nats.stream.per_subject_limits_unsupported` | `TestOpen_PerSubjectLimitsRefused`, `TestRead_PerSubjectLimitsAddedWhileRunning` |
 | Another subject deleted or purged above `F` by an operator | `nats.stream.truncated` (fails closed; the subject of a removed message is invisible); one-shot `acceptFrontier` | `TestRead_OtherSubjectDeleted_FailsClosed` |
-| Restore to a snapshot taken after `F`, while stopped | **not detected**: unread messages published after `F` and destroyed by the restore are lost without an error (see Known undetectable case) | `TestOpen_RestoreAfterFrontier_ExpectedFailure` (expected failure, asserts the silent loss) |
+| Restore that destroys subject messages the source has not fetched (snapshot contains `F`), while stopped **or running** | **not detected**: those messages are lost without an error (see Known undetectable case); while running, advisory hardening (pending) may turn it into `nats.stream.admin_event` | `TestOpen_RestoreAfterFrontier_ExpectedFailure`, `TestRead_RestoreAfterFrontier_ExpectedFailure` (expected failures, assert the silent loss) |
+| A subject message deleted, or a subject message published, between `verify`'s server reads | delete: `nats.stream.truncated`; publish: `F` stays below it | `TestRead_AdvanceRace_DeleteBetweenCalls`, `TestRead_AdvanceRace_PublishBetweenCalls` |
+| Lagging R3 follower answering a direct get | not possible: `g` and the message at `F` are leader reads | `TestRead_LeaderStepdown` (R3, `AllowDirect`) |
+| Restore, purge or message-delete advisory for the stream while running (hardening, pending decision) | `nats.stream.admin_event` | `TestRead_AdvisoryRestore_FailsClosed`, `TestRead_AdvisoryPurge_FailsClosed`, `TestRead_AdvisoryPermissionDenied` |
 | Sealed stream | reads continue | `TestRead_SealedStream` |
 | Reading a mirror or sourced stream whose origin is purged or recreated | The mirror keeps what it already holds. The expected behaviour is that an origin recreate does not move the mirror's sequences backwards, and if it does, `LastSeq < last` fails closed. Not verified yet: an expected-failure test until it is | `TestRead_MirrorOriginRecreated` (expected failure until verified) |
 | Ack-ahead: Conduit's position lags, two restarts | resumes both times, nothing lost (no ack state exists) | `TestOpen_PositionLags_TwoRestarts` |
@@ -407,6 +503,7 @@ The README gets an "Upgrading from v0.3.x" section with these steps and the code
 
 Every code goes in the README table with what to do: `nats.server_unsupported`, `nats.stream.not_found`,
 `nats.stream.retention_unsupported`, `nats.stream.per_subject_limits_unsupported`, `nats.stream.subject_not_bound`,
+`nats.stream.admin_event` (if the advisory hardening is adopted),
 `nats.stream.recreated`,
 `nats.stream.truncated`, `nats.position.unverifiable`, `nats.position.subject_mismatch`, `nats.position.legacy`,
 `nats.position.legacy_history_gone`, `nats.position.version`, `nats.position.invalid`, `nats.permission_denied`,
@@ -430,8 +527,8 @@ record's position so the stream's duplicate window removes those. The destinatio
 - **Messages removed while running.** The coverage check above `F` fails closed. Other subjects' removals below `F`
   are never examined, so quiet subjects and age-out do not trip it. An operator's delete of another subject above
   `F` fails closed and is accepted with the one-shot token.
-- **Restore to a snapshot taken after `F`, while stopped.** Not detected (Known undetectable case). Expected-failure
-  test, pending DeVaris's decision.
+- **A restore that destroys subject messages the source has not fetched**, while stopped or running. Not detected
+  (Known undetectable case). Expected-failure tests, pending DeVaris's decision; advisory hardening proposed.
 - **Slow pipeline on a short-retention stream.** Messages age out before they are read, which is a real loss
   caused by the stream's limits. The source stops with `nats.stream.truncated`, naming the first available sequence.
   It is surfaced, not hidden.
@@ -503,6 +600,8 @@ package, local probe program, 2026-12-03:
 | Review probe: mirroring a work-queue stream drains it (`W` `msgs=0`, mirror holds 3); mirroring an interest stream keeps the messages | yes | yes |
 | Review probe: a subject-filtered purge shows as interior deletes and leaves `FirstSeq` | yes | yes |
 | Review probe: a stream aged out empty keeps `LastSeq` and `LastTime` | yes | yes |
+| Review probe @ d02df0f: the last message for `foo.a`, `foo.*`, `foo.>` and `foo.*.c` is the newest message of any matching subject (`STREAM.MSG.GET last_by_subj` and `DIRECT.GET`, `AllowDirect` off and on); an unmatched filter returns `err_code=10037` | yes | yes |
+| Review probes @ d02df0f: both orders of separate `StreamInfo` and last-message reads lose a message under an injected delete or publish (the reason for the ordered three-read `verify`) | yes | yes |
 | v0.3.2's position type fails to decode `"opt_seq":"v2"` (Go 1.26.11, the v0.3.2 struct) | n/a | n/a |
 | Delete and recreate under the same name: new `Created`, `LastSeq` 0 | yes | yes |
 
@@ -522,9 +621,12 @@ Written in as proposed. Each needs DeVaris's written decision on this PR.
 3. **No `allowStreamGap` and no `allowUnverifiedPosition`.** The frontier removes the false positives that made
    them look necessary (quiet subjects, age-out). Per-subject-limit streams are refused. Anything left is accepted
    only by the one-shot `acceptFrontier` token.
-4. **Restore to a snapshot taken after `F`, while stopped**, is a known silent path (see Known undetectable case).
-   It is carried as an expected-failure test and needs a decision among the listed mitigations or an explicit
-   written acceptance.
+4. **A restore that destroys messages the source has not fetched** (while stopped or running) is a known silent
+   path. See Known undetectable case. No fail-closed interim exists. The decision is among the listed options. The
+   reviewer recommends written acceptance (4), with both expected-failure tests in the suite, the upstream request
+   filed and linked, and the advisory detection (1) as hardening.
+5. **Advisory hardening**: adopt or not. If adopted, decide whether a missing advisory permission fails closed or
+   only disables the hardening.
 
 ## Related
 
