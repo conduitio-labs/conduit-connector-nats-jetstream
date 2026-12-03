@@ -1,12 +1,10 @@
 # Source redesign: limits retention, Conduit's position as the only state
 
-Status: proposed, 2026-12-03; revised after reviews @ 632d109, @ 3ed2eb3, @ bf3452f, @ d02df0f and @ 1273e2c. Decision:
-DeVaris,
-2026-12-03
-("Option A").
-It supersedes the approach of the pull requests 211, 212, 213 and 216, which are closed when the implementation PR
-opens. Roadmap: Conduit v0.23, "NATS JetStream source and destination (certified from labs `nats-jetstream`)", planned
-in [Conduit #3503](https://github.com/ConduitIO/conduit/pull/3503).
+Status: proposed, 2026-12-03; revised after reviews @ 632d109, @ 3ed2eb3, @ bf3452f, @ d02df0f, @ 1273e2c
+and @ 7856191. Decision: DeVaris, 2026-12-03 ("Option A"). It supersedes the approach of the pull requests 211,
+212, 213 and 216, which are closed when the implementation PR opens. Roadmap: Conduit v0.23, "NATS JetStream
+source and destination (certified from labs `nats-jetstream`)", planned in
+[Conduit #3503](https://github.com/ConduitIO/conduit/pull/3503).
 
 ## Summary
 
@@ -169,8 +167,8 @@ Every failure is closed. The checks, in order:
 | # | Check | Error |
 | --- | --- | --- |
 | 1 | In both `A` and `B`, `Created == stream_created`; retention, per-subject limits and subject binding as at Open. And `B.LastSeq ≥ A.LastSeq ≥ F.seq` | `nats.stream.recreated`; the Open codes |
-| 2 | **Consistency of `B`**: for a non-empty stream, `B.Msgs + len(B.Deleted) == B.LastSeq − B.FirstSeq + 1`. An empty stream reports `FirstSeq = LastSeq + 1`, `Msgs = 0` and `deleted=[0]`, and is exempt | `nats.stream.state_inconsistent` |
-| 3 | Identity: the message at `F.seq` exists with time `F.time`, **or** the stream aged out empty exactly at `F` (`B.LastSeq == F.seq` and `B.LastTime == F.time`). While a waiver is active, the same check runs against the token's `T` instead | the message exists with another time, or `B.LastSeq < F.seq`: `nats.stream.recreated`. It is gone and the stream has moved on: `nats.position.unverifiable` |
+| 2 | **Consistency of `B`**: when `B.Msgs > 0`, `B.Msgs + len(B.Deleted) == B.LastSeq − B.FirstSeq + 1`. Empty streams (`B.Msgs == 0`) are exempt in exactly two shapes: emptied (`FirstSeq == LastSeq + 1`, after a purge, an age-out or deleting the only message) and never written (`FirstSeq == LastSeq == 0`). Any other shape with `Msgs == 0` fails | `nats.stream.state_inconsistent` |
+| 3 | Identity, one of: (a) the message at `F.seq` exists with time `F.time`; (b) the stream is aged out empty exactly at `F` (`B.Msgs == 0`, `B.LastSeq == F.seq`, `B.LastTime == F.time`); (c) **while running only**, a previous `verify` of this run proved (b) at the current `F` (the in-memory flag `E`), and now `B.FirstSeq ≥ F.seq + 1` and `B.LastSeq ≥ F.seq`: the stream has had messages appended after being empty at `F`. While a waiver is active, (a) and (b) run against the token's `T` instead | the message exists with another time, or `B.LastSeq < F.seq`: `nats.stream.recreated`. It is gone and none of (a)–(c) holds: `nats.position.unverifiable` |
 | 4 | Coverage, read from `B`: no sequence that the source did not deliver and that is not in `W` was removed in `(F.seq, r1.seq)` or between consecutive records. When `advance` will move `F` to `A.LastSeq` (below), the same holds over `(F.seq, A.LastSeq]`. A removal is `B.FirstSeq` passing into the range, or a deleted sequence of `B` inside it | `nats.stream.truncated` |
 
 Then `advance`, the only place `F` changes:
@@ -234,8 +232,29 @@ Why this is sound overall:
 - **Quiet subjects do not trip truncation while running** (confirmed @ d02df0f). When the subject has nothing
   undelivered, `F` advances to `A.LastSeq` on every fetch, including empty ones. Other subjects' age-out stays
   below `F`. Test: `TestRead_QuietSubject_NoFalseTruncation`, with a guard on `advance`.
-- **Identity while running.** `F` is at most one fetch interval old. The aged-out-empty equality covers a fully
-  idle stream.
+- **Identity while running.** `F` is at most one fetch interval old, so its message is normally present (clause a).
+  A stream that ages out completely is covered by clause (b) while it stays empty.
+- **A stream that ages out empty and then receives a message, while running** (review @ 7856191, finding A). Clause
+  (b) stops holding at the first publish: `B.LastSeq > F.seq`, and the message at `F` is gone. While the stream is
+  empty, `advance` cannot move `F` either, because `A.LastSeq == F.seq`. Without clause (c), every stream whose
+  traffic pauses for longer than `MaxAge` would stop a running source on its next message. Clause (c) carries
+  "verified aged-out-empty at `F`" as the in-memory flag `E`. `E` is set when clause (b) passes and cleared whenever
+  `F` changes. With `E` set, the source accepts the missing message at `F` when the stream only grew after `F`:
+  `FirstSeq ≥ F.seq + 1` and `LastSeq ≥ F.seq`. Every sequence above `F` is then new since the empty state, and
+  check 4 still examines removals above `F`, so a new message that ages out before it is fetched is `truncated`,
+  not silent. Then `advance` runs as usual and moves `F` off the empty point.
+  - What (c) cannot see: a restore during the window between the empty `verify` and this one, to a snapshot that
+    contains the empty state. That is the Known undetectable case, bounded here by one fetch interval.
+  - `E` lives in memory only. After a restart, the stored `F` is the last record's frontier, and a stream that aged
+    out empty since then is the restart-after-quiet case, with the token.
+  - Test: `TestRead_StreamAgedOutEmptyThenPublish`, on 2.9.25 and 2.10.20, file and memory storage:
+    1. publish `a@1 b@2`;
+    2. let the stream age out empty with `verify` running;
+    3. publish `b@3`, then `a@4`;
+    4. expect no stop, with `a@4` delivered.
+
+    It is paired with `TestRead_StreamAgedOutEmptyThenRestore` (expected failure, inside the undetectable window)
+    and with a guard on clause (c).
 - **Restore while caught up and idle** (confirmed @ d02df0f), and **recreate or restore while running after the
   fetch has passed the destroyed messages**: check 1 or check 3. Tests:
   - `TestRead_StreamRestoredWhileIdle` and `TestRead_StreamRestoredWhileIdle_FastPublish`;
@@ -247,10 +266,19 @@ Why this is sound overall:
   message an earlier time.
 - **Ack-ahead cannot occur.** On a limits stream an ack removes nothing, and `F` and the resume point come only
   from Conduit's stored position.
-- **Empty streams** report `deleted=[0]` on both servers. That is harmless, and the generator includes it.
-- **Wildcard filters** (verified in the review on both servers, direct and non-direct get): the last message of
-  a filter is the newest message of any matching subject, which is what `advance` needs. Regression test:
-  `TestOpen_LastMsgForSubject_FilterForms`.
+- **Empty-stream shapes** (measured in the review on both versions, both storage types):
+
+  | Case | File storage | Memory storage |
+  | --- | --- | --- |
+  | Never written | `first=0 last=0 msgs=0 deleted=[0]` | `first=0 last=0 msgs=0 deleted=[]` |
+  | Emptied (purged, aged out, only message deleted) | `first=L+1 last=L msgs=0 deleted=[]` | same |
+
+  Emptied streams satisfy the equation on their own. The never-written shape, which a new pipeline on a fresh
+  memory stream reads at Open, is the second exemption in check 2. Tests: `TestOpen_NeverWrittenStream` (file and
+  memory) and `TestOpen_EmptiedStream`, on both versions. The generator includes both shapes.
+- **Wildcard filters**: `next_by_subj` with a wildcard filter (`a.*`) returns the first message at or after the
+  given sequence of any matching subject. Verified in the review @ 7856191 on both versions, which is what `advance`
+  needs. Regression test: `TestRead_NextBySubject_FilterForms` (literal, `*`, `>` and mixed filters).
 
 ### Restart after a quiet period, and the one-shot acceptance
 
@@ -275,9 +303,23 @@ when it is longer than a fixed limit, with the ranges in the log line:
 acceptFrontier: "47@2026-12-03T16:01:50.853938050Z;missing=2-36"
 ```
 
+**Tokens never waive an identity change.** A token is offered, and accepted, only when every failure of the stored
+position is one of these two:
+
+- `nats.position.unverifiable`: the message at `F` is gone and nothing proves continuity;
+- `nats.stream.truncated`: sequences above `F` are missing.
+
+It is never offered or accepted for `nats.stream.recreated` (a different `Created`, a different message at `F`, or
+`LastSeq < F.seq`), for `nats.stream.state_inconsistent`, or for any Open refusal. Those mean a different stream or
+an unreadable state, and the only remedy is a position reset by the operator. A token's missing set lists sequences
+of the same stream identity, `Created` equal to the position's. Without this rule, a restore to a snapshot taken
+before `F` and then republished would get a token with `M = ∅`, and resuming at `stream_seq + 1` would skip the
+republished messages that reuse sequences at or below `stream_seq`.
+
 On applying a token, at this Open or any later one, all of the following must hold:
 
-- the stored position failed check 3 or 4;
+- checks 1 and 2 pass (same `Created`, readable state), and the stored position's only failures are `unverifiable`
+  and/or `truncated`;
 - the message at `T.seq` exists with time `T.time`, or the stream aged out empty exactly there;
 - the **current** missing set in `(F.seq, T.seq]` equals the token's `M` exactly.
 
@@ -310,14 +352,20 @@ This waives exactly the removals the operator was shown, and nothing else:
   against `T` fails with `recreated`. That covers the earlier review's restart-2 sequence.
 - **Age-out between acceptance and a crash** changes `M`. Re-applying the token after a crash therefore usually
   needs a new token. That is fail-closed and shows the operator the new range each time.
-- Positions stored while `W` is active carry the stored `F` unchanged, so a restart re-applies the same token
-  against the same `M`. Once `F` passes `T`, positions carry the new `F`, and the token is no longer consulted. The
-  README tells the operator to remove it then.
+- **A restart while `W` is active ends fail-closed with a new token**, not with the same token applied again.
+  Positions carry `F` as it stood for each record, and `advance` moves `F` per delivered record inside `(F, T]`.
+  At the restart, the missing set above the stored `F` is a subset of `M`, or it has new removals, so the old token
+  never matches. The source fails closed and prints the current state, and the operator accepts again with what is
+  shown. Once `F` passes `T`, nothing is missing above it, and the token is not consulted. The README tells the
+  operator to remove it then.
 
 Test: `TestOpen_AcceptFrontier`. It covers:
 
 - a wrong `T` or `M` is refused;
 - the right token is accepted, `F` does not move, and only `M` is waived;
+- **a token cannot pass `recreated`**: restore to a snapshot taken before `F`, republish, and expect `recreated`
+  with no token offered. A hand-built token is rejected as well;
+- a restart while `W` is active gives a new error and a new token;
 - a subject message in `(F, T] \ M` that ages out after acceptance and before delivery: `truncated`;
 - the review's age-out restart 2 (`m@37`) fails with a new token naming 37;
 - a restore after acceptance fails with `recreated`;
@@ -514,7 +562,9 @@ an expected failure.
 | Recreated while running (consumer resets to `last + 1` on the new stream) | per-fetch `Created` check: `nats.stream.recreated` | `TestRead_StreamRecreatedWhileRunning` |
 | Restored from a snapshot while running (`Created` kept) | `LastSeq < F.seq` or a different message at `F.seq`: `nats.stream.recreated` | `TestRead_StreamRestoredWhileRunning` |
 | Restored while caught up and idle (the consumer resets to consumer sequence 1 before its first delivery) | empty-fetch `verify` (`LastSeq < F.seq`) or the first fetch with records (message at `F.seq` differs): `nats.stream.recreated`, before any record of the new history | `TestRead_StreamRestoredWhileIdle`, `TestRead_StreamRestoredWhileIdle_FastPublish` |
-| Quiet subject on a multi-subject `MaxAge` stream, while running (resets included) | `F` advances to `LastSeq` while the subject has nothing undelivered; no `truncated`, no `unverifiable` | `TestRead_QuietSubject_NoFalseTruncation`, `TestRead_QuietSubject_ResetsAndRestarts` |
+| Quiet subject on a multi-subject `MaxAge` stream, while running (resets included) | `F` advances to `A.LastSeq` while the subject has nothing undelivered; no `truncated`, no `unverifiable` | `TestRead_QuietSubject_NoFalseTruncation`, `TestRead_QuietSubject_ResetsAndRestarts` |
+| Whole stream ages out empty, then a message is published, while running | clause (c) of check 3: no stop; a new message that ages out before it is fetched: `truncated` | `TestRead_StreamAgedOutEmptyThenPublish` (both versions, both storage types) |
+| Never-written stream (memory or file) at Open | valid (check 2's second exemption) | `TestOpen_NeverWrittenStream` |
 | Quiet subject longer than `MaxAge`, restart | `nats.position.unverifiable` (and possibly `truncated` above `F`); one-shot `acceptFrontier` token naming `T` and the exact missing set | `TestOpen_QuietSubjectAgedOut`, `TestOpen_AcceptFrontier` |
 | Recreated, same name (new creation time, sequences restart) | `nats.stream.recreated` | `TestOpen_StreamRecreated`, with the message at the position deleted too: `TestOpen_StreamRecreated_PositionMessageGone` |
 | Restored from a snapshot taken before the position, new messages reuse sequences | `nats.stream.recreated` (message time) | `TestOpen_StreamRestored` (snapshot/restore through `$JS.API`) |
@@ -535,7 +585,7 @@ an expected failure.
 | A subject message deleted, published, or published-and-deleted (subject last message) between `verify`'s server reads | `truncated`, or `F` stays below the undelivered message (`next_by_subj`) | `TestRead_AdvanceRace_{DeleteBetweenCalls,PublishBetweenCalls,SubjectLastDeleted}`, on 2.9.25 and 2.10.20, file and memory storage |
 | Removal hidden from `deleted` (2.9.25 memory storage, tail delete) | consistency check: `nats.stream.state_inconsistent` | `TestRead_HiddenTailDelete` |
 | Restore between `A` and `B` within one `verify` | `B.LastSeq ≥ A.LastSeq` or `Created`: `nats.stream.recreated` | `TestRead_RestoreBetweenReads` |
-| Lagging R3 follower answering a direct get | not possible: `g` and the message at `F` are leader reads | `TestRead_LeaderStepdown` (R3, `AllowDirect`) |
+| Lagging R3 follower answering a direct get | not possible: `n` (`next_by_subj`) and the message at `F` are leader reads | `TestRead_LeaderStepdown` (R3, `AllowDirect`) |
 | Restore, delete or create advisory for the stream while running (hardening, pending decision; at most once, never a guarantee) | `nats.stream.admin_event` | `TestRead_AdvisoryRestore_FailsClosed`, `TestRead_AdvisoryDeleted_FailsClosed`, `TestOpen_AdvisorySubscribedBeforeVerify`, `TestRead_AdvisoryReconnectLogsGap`, `TestRead_AdvisoryPermissionDenied` |
 | Sealed stream | reads continue | `TestRead_SealedStream` |
 | Reading a mirror or sourced stream whose origin is purged or recreated | The mirror keeps what it already holds. The expected behaviour is that an origin recreate does not move the mirror's sequences backwards, and if it does, `LastSeq < last` fails closed. Not verified yet: an expected-failure test until it is | `TestRead_MirrorOriginRecreated` (expected failure until verified) |
@@ -662,8 +712,9 @@ nothing behind.
 - Acceptance suite v2 against real NATS (a separate PR once this lands).
 - Unit and property tests:
   - position round trip;
-  - `verify`/`advance` as a pure function over generated histories. A history is a mix of subjects, deliveries,
-    age-out, interior deletes (including `deleted=[0]` on empty streams), restores and recreates.
+  - `verify`/`advance` against live 2.9.25 and 2.10.20 servers, file and memory storage, not against a model.
+    Generated histories mix subjects, deliveries, age-out, interior deletes, both empty-stream shapes, restores and
+    recreates. Each operation is applied to the server between `verify`'s reads.
   - The properties are: no removal of an undelivered subject message is missed; no `truncated` is reported for
     removals of other subjects below `F` or for contiguous deliveries; no restore before `F` passes; and `F` only
     moves forward and only where the coverage invariant holds.
