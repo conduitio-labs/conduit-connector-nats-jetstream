@@ -17,21 +17,27 @@ record), so the difference is `verify` alone. In-process, against a real NATS se
 
 ## Results
 
-Workflow run 47221268399 (`bench-verify`, PR #218, GitHub-hosted `ubuntu-latest`, NATS 2.10.20 file storage,
-20,000 subject records plus 2,000 interleaved, 9 rounds per variant):
+Workflow run 47227442182 (`bench-verify`, PR #218 at 56fac02a, GitHub-hosted `ubuntu-latest`, NATS 2.10.20 file
+storage, 20,000 subject records plus 2,000 interleaved, 9 rounds per variant, the baseline building the same
+records as the source):
 
-| Variant | Median | Min | Max | Records/s at the median |
-| --- | --- | --- | --- | --- |
-| With verify on every fetch | 279 ms | 269 ms | 288 ms | 71,582 |
-| Without verify (bare ordered reader) | 83 ms | 81 ms | 86 ms | 239,550 |
+| Fetch batch | Variant | Median | Min | Max | Records/s at the median |
+| --- | --- | --- | --- | --- | --- |
+| 1000 (default) | With verify on every fetch | 89 ms | 83 ms | 99 ms | 224,793 |
+| 1000 (default) | Without verify (reader plus record construction) | 69 ms | 66 ms | 72 ms | 289,194 |
+| 100 | With verify on every fetch | 272 ms | 264 ms | 279 ms | 73,538 |
+| 100 | Without verify (reader plus record construction) | 124 ms | 121 ms | 131 ms | 161,340 |
 
-Overhead of the median with verify over the median without: **+234.7%** (about 3.3 times the read time). The spread
-is narrow (±4% around each median), so the difference is the checks, not noise.
+Overhead of the median with verify over the median without: **+28.6%** at batch 1000, **+119.4%** at batch 100.
 
-Where the cost goes: each fetch of at most 100 records adds four request round trips (two `StreamInfo`, one of them
-with deleted details, one `next_by_subj`, one message read at the frontier). At 100 records per fetch that is about
-4 round trips per 100 records on top of the fetch itself. A larger fetch batch amortises it; the checks themselves
-do not depend on the batch size. Before certification this needs a decision: accept the cost, raise the fetch batch
-(and measure), or reduce the reads per fetch without weakening the proof (for example skip the second
-`StreamInfo` when `next_by_subj` returns a message above `A.LastSeq` and the batch was empty — any change to the
-check order needs a design-doc amendment and re-review, because the order is what makes `advance` sound).
+Where the cost goes: each fetch adds four request round trips (two `StreamInfo`, one of them with deleted details,
+one `next_by_subj`, one message read at the frontier), whatever the batch size. The cost per record therefore falls
+with the batch, and it grows with the network round-trip time: the runner talks to the server over loopback, so
+on a real network the fixed cost per fetch is larger. The checks do not depend on the batch size. Reducing the
+reads per fetch would need a design-doc amendment and re-review, because the read order is what makes `advance`
+sound.
+
+The earlier run (47221268399, batch 100, baseline without record construction) reported +234.7%; it overstated the
+overhead because its baseline skipped the position marshal and record construction the source also does. The PR
+review measured the same trend on Docker for Mac across batch sizes 100 to 2000 (65.6k to 320k records/s with
+verify).
