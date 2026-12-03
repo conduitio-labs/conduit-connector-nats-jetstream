@@ -28,6 +28,13 @@ import (
 const (
 	// defaultDeliverSubjectSuffix is the default deliver subject suffix.
 	defaultDeliverSubjectSuffix = "conduit"
+
+	// Values of the deliverPolicy and ackPolicy parameters.
+	deliverPolicyAll  = "all"
+	deliverPolicyNew  = "new"
+	ackPolicyExplicit = "explicit"
+	ackPolicyNone     = "none"
+	ackPolicyAll      = "all"
 )
 
 // Config holds source specific configurable values.
@@ -78,9 +85,9 @@ func (c *Config) Validate(ctx context.Context) error {
 
 func (c Config) NATSDeliverPolicy() nats.DeliverPolicy {
 	switch c.DeliverPolicy {
-	case "all", "":
+	case deliverPolicyAll, "":
 		return nats.DeliverAllPolicy
-	case "new":
+	case deliverPolicyNew:
 		return nats.DeliverNewPolicy
 	default:
 		// shouldn't happen, because the SDK should limit the options to only the valid ones
@@ -90,11 +97,11 @@ func (c Config) NATSDeliverPolicy() nats.DeliverPolicy {
 
 func (c Config) NATSAckPolicy() nats.AckPolicy {
 	switch c.AckPolicy {
-	case "explicit":
+	case ackPolicyExplicit:
 		return nats.AckExplicitPolicy
-	case "none":
+	case ackPolicyNone:
 		return nats.AckNonePolicy
-	case "all":
+	case ackPolicyAll:
 		return nats.AckAllPolicy
 	default:
 		// shouldn't happen, because the SDK should limit the options to only the valid ones
