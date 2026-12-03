@@ -36,6 +36,9 @@ const (
 	// longer exists, so the stream cannot be verified to be the one the
 	// position was read from, and allowUnverifiedPosition is false.
 	CodePositionUnverifiable = "nats.position.unverifiable"
+	// CodeConsumerMismatch: a consumer with the configured durable name
+	// exists but reads another subject or uses another ack policy.
+	CodeConsumerMismatch = "nats.consumer.mismatch"
 	// CodeStreamRecreated: the stream is not the one the position was read
 	// from: it was deleted and created again under the same name, or replaced
 	// by a restore from a backup that reuses sequences already read.

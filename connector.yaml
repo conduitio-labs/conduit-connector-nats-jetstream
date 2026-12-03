@@ -98,8 +98,11 @@ specification:
         validations: []
       - name: durable
         description: |-
-          Durable is the name of the Consumer, if set will make a consumer durable,
-          allowing resuming consumption where left off.
+          Durable is the name of the durable JetStream consumer the source reads
+          through. The consumer is kept when the pipeline stops, so the stream
+          keeps its interest and the source resumes where it left off, and is
+          deleted when the connector is deleted. The default is derived from the
+          connector ID.
         type: string
         default: ""
         validations: []

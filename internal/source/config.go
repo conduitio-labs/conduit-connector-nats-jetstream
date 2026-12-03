@@ -16,8 +16,12 @@ package source
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
 
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/config"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -52,8 +56,11 @@ type Config struct {
 	BufferSize int `json:"bufferSize" validate:"greater-than=64" default:"1024"`
 	// Stream is the name of the Stream to be consumed.
 	Stream string `json:"stream" validate:"required"`
-	// Durable is the name of the Consumer, if set will make a consumer durable,
-	// allowing resuming consumption where left off.
+	// Durable is the name of the durable JetStream consumer the source reads
+	// through. The consumer is kept when the pipeline stops, so the stream
+	// keeps its interest and the source resumes where it left off, and is
+	// deleted when the connector is deleted. The default is derived from the
+	// connector ID.
 	Durable string `json:"durable"`
 	// DeliverSubject specifies the JetStream consumer deliver subject.
 	DeliverSubject string `json:"deliverSubject"`
@@ -88,6 +95,9 @@ type Config struct {
 	// Set it only for a stream that is never replaced or restored, such as a
 	// work-queue stream, whose acked messages are always removed.
 	AllowUnverifiedPosition bool `json:"allowUnverifiedPosition" default:"false"`
+
+	// generatedDurable is true when Durable was generated for this run only.
+	generatedDurable bool
 }
 
 // Validate is called by the SDK after the configuration is decoded. It fills
@@ -97,11 +107,19 @@ type Config struct {
 // API: an unset durable gets a random name, and an unset deliver subject is
 // derived from that random name, not from a user-supplied durable.
 func (c *Config) Validate(ctx context.Context) error {
-	durable := "conduit-connector-nats-jetstream-" + uuid.NewString()
+	connectorID := sdk.ConnectorIDFromContext(ctx)
 	if c.ConnectionName == "" {
-		c.ConnectionName = sdk.ConnectorIDFromContext(ctx)
+		c.ConnectionName = connectorID
 	}
-	if c.Durable == "" {
+	durable := c.Durable
+	if durable == "" {
+		durable = defaultDurable(connectorID)
+		if durable == "" {
+			// No connector ID (the connector runs outside Conduit): no later
+			// run can find the consumer by name, so it is deleted on stop.
+			durable = "conduit-connector-nats-jetstream-" + uuid.NewString()
+			c.generatedDurable = true
+		}
 		c.Durable = durable
 	}
 	if c.DeliverSubject == "" {
@@ -112,6 +130,33 @@ func (c *Config) Validate(ctx context.Context) error {
 		c.DefaultSourceMiddleware.Validate(ctx),
 		c.Config.Validate(),
 	)
+}
+
+// defaultDurable returns the durable consumer name the source uses when none
+// is configured: stable for a connector across restarts, so the consumer
+// survives stops, and unique per connector. Consumer names cannot contain
+// whitespace, '.', '*', '>', '/' or '\\', so those are replaced, and a hash of
+// the full ID keeps names unique after the replacement. It returns "" when
+// there is no connector ID.
+func defaultDurable(connectorID string) string {
+	if connectorID == "" {
+		return ""
+	}
+
+	safe := []rune(strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r), strings.ContainsRune(".*>/\\", r):
+			return '_'
+		default:
+			return r
+		}
+	}, connectorID))
+	if len(safe) > 64 {
+		safe = safe[:64]
+	}
+	sum := sha256.Sum256([]byte(connectorID))
+
+	return "conduit-" + string(safe) + "-" + hex.EncodeToString(sum[:4])
 }
 
 func (c Config) NATSDeliverPolicy() nats.DeliverPolicy {

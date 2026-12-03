@@ -16,9 +16,12 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/internal"
+	commonscfg "github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/nats-io/nats.go"
@@ -74,6 +77,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		AllowStreamGap: s.config.AllowStreamGap,
 
 		AllowUnverifiedPosition: s.config.AllowUnverifiedPosition,
+		DeleteConsumerOnStop:    s.config.generatedDurable,
 	})
 	if err != nil {
 		return fmt.Errorf("init jetstream iterator: %w", err)
@@ -127,6 +131,56 @@ func (s *Source) Teardown(context.Context) error {
 		s.nc.Close()
 		// Callbacks log with the Open context; none may run after Teardown.
 		internal.WaitClosed(s.closed)
+	}
+
+	return nil
+}
+
+// LifecycleOnDeleted deletes the durable consumer the source kept across
+// stops, so the stream stops holding messages for a pipeline that no longer
+// exists. Conduit calls it when the connector is deleted, without Configure
+// or Open, so it parses the configuration itself. A consumer or stream that
+// is already gone is not an error.
+func (s *Source) LifecycleOnDeleted(ctx context.Context, cfg commonscfg.Config) error {
+	var c Config
+	if err := cfg.Sanitize().DecodeInto(&c); err != nil {
+		return fmt.Errorf("decode configuration: %w", err)
+	}
+
+	durable := c.Durable
+	if durable == "" {
+		durable = defaultDurable(sdk.ConnectorIDFromContext(ctx))
+	}
+	if durable == "" || c.Stream == "" {
+		// A generated name: that consumer was deleted when its run stopped.
+		return nil
+	}
+
+	opts, err := internal.GetConnectionOptions(c.Config)
+	if err != nil {
+		return fmt.Errorf("get connection options: %w", err)
+	}
+	conn, err := nats.Connect(c.ToURL(), opts...)
+	if err != nil {
+		return fmt.Errorf("connect to NATS to delete consumer %q: %w", durable, err)
+	}
+	defer conn.Close()
+
+	js, err := conn.JetStream()
+	if err != nil {
+		return fmt.Errorf("get jetstream context: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	err = js.DeleteConsumer(c.Stream, durable, nats.Context(ctx))
+	switch {
+	case err == nil:
+		sdk.Logger(ctx).Info().Str("stream", c.Stream).Str("consumer", durable).Msg("deleted durable consumer")
+	case errors.Is(err, nats.ErrConsumerNotFound), errors.Is(err, nats.ErrStreamNotFound):
+	default:
+		return fmt.Errorf("delete consumer %q of stream %q: %w", durable, c.Stream, err)
 	}
 
 	return nil

@@ -16,6 +16,7 @@ package source
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -177,4 +178,28 @@ func TestParse_DeliverPolicy(t *testing.T) {
 			is.Equal(tc.want, parsed.NATSDeliverPolicy())
 		})
 	}
+}
+
+func TestDefaultDurable(t *testing.T) {
+	is := is.New(t)
+
+	is.Equal(defaultDurable(""), "")
+
+	a := defaultDurable("pipeline-1:nats.source")
+	is.True(!strings.ContainsAny(a, ".*>/\\ \t"))
+	is.Equal(a, defaultDurable("pipeline-1:nats.source"))  // stable
+	is.True(a != defaultDurable("pipeline-1:nats_source")) // unique after replacement
+}
+
+func TestParse_Durable_FromConnectorID(t *testing.T) {
+	is := is.New(t)
+
+	parsed, err := parseConfig(context.Background(), commonscfg.Config{
+		"urls":    "nats://127.0.0.1:1222",
+		"subject": "test-subject",
+		"stream":  "test-stream",
+	})
+	is.NoErr(err)
+	// No connector ID in the context: a generated name, deleted on stop.
+	is.True(parsed.generatedDurable)
 }

@@ -30,7 +30,7 @@ import (
 // with every redelivery and restarts at 1 for every new consumer, so resuming
 // from it as a stream sequence could skip records. Version 1 positions cannot
 // be mapped to a stream sequence and are handled by the legacyPosition
-// setting (see getSubscriberOpts).
+// setting (see consumerConfig).
 //
 // Version 2 holds the stream sequence of the message, which identifies it in
 // the stream for as long as the stream exists, the creation time of the

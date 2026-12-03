@@ -35,6 +35,9 @@ const fetchSize = 1
 type jetstreamSubscriber interface {
 	PullSubscribe(subj, durable string, opts ...nats.SubOpt) (*nats.Subscription, error)
 	UpdateConsumer(stream string, cfg *nats.ConsumerConfig, opts ...nats.JSOpt) (*nats.ConsumerInfo, error)
+	AddConsumer(stream string, cfg *nats.ConsumerConfig, opts ...nats.JSOpt) (*nats.ConsumerInfo, error)
+	ConsumerInfo(stream, name string, opts ...nats.JSOpt) (*nats.ConsumerInfo, error)
+	DeleteConsumer(stream, consumer string, opts ...nats.JSOpt) error
 	StreamInfo(stream string, opts ...nats.JSOpt) (*nats.StreamInfo, error)
 	GetMsg(name string, seq uint64, opts ...nats.JSOpt) (*nats.RawStreamMsg, error)
 }
@@ -87,11 +90,21 @@ type IteratorParams struct {
 	// the message at the position's sequence no longer exists, so the stream
 	// cannot be verified to be the one the position was read from.
 	AllowUnverifiedPosition bool
+	// DeleteConsumerOnStop deletes the consumer when the iterator stops. It
+	// is set when the durable name was generated for this run only (no
+	// connector ID and no configured durable), so no later run can use it.
+	DeleteConsumerOnStop bool
 }
 
-// getSubscriberOpts returns a NATS subscribe options based on the IteratorParams's fields.
-func (p IteratorParams) getSubscriberOpts(ctx context.Context) ([]nats.SubOpt, error) {
-	var opts []nats.SubOpt
+// consumerConfig returns the configuration of the durable pull consumer the
+// source creates when none exists yet.
+func (p IteratorParams) consumerConfig() (*nats.ConsumerConfig, error) {
+	cfg := &nats.ConsumerConfig{
+		Durable:       p.Durable,
+		FilterSubject: p.Subject,
+		AckPolicy:     p.AckPolicy,
+		MaxWaiting:    p.BufferSize,
+	}
 
 	parsed, err := parsePosition(p.SDKPosition)
 	if err != nil {
@@ -118,7 +131,7 @@ func (p IteratorParams) getSubscriberOpts(ctx context.Context) ([]nats.SubOpt, e
 		}
 		// DeliverAll, not the configured deliver policy: with "new" a replay
 		// would skip everything already in the stream.
-		opts = append(opts, nats.DeliverAll())
+		cfg.DeliverPolicy = nats.DeliverAllPolicy
 	case !parsed.none:
 		// Invariant 2: resume after the last acked record. StreamSeq is the
 		// stream sequence of that record, and StartSequence sets the
@@ -127,35 +140,13 @@ func (p IteratorParams) getSubscriberOpts(ctx context.Context) ([]nats.SubOpt, e
 		// the subject at or after that stream sequence
 		// (https://docs.nats.io/nats-concepts/jetstream/consumers#deliverpolicy).
 		// guard: resume-stream-seq tests=TestSource_Resume_AfterRedelivery
-		opts = append(opts, nats.StartSequence(parsed.position.StreamSeq+1))
+		cfg.DeliverPolicy = nats.DeliverByStartSequencePolicy
+		cfg.OptStartSeq = parsed.position.StreamSeq + 1
 	default:
-		switch p.DeliverPolicy {
-		case nats.DeliverAllPolicy:
-			opts = append(opts, nats.DeliverAll())
-		case nats.DeliverNewPolicy:
-			opts = append(opts, nats.DeliverNew())
-		}
+		cfg.DeliverPolicy = p.DeliverPolicy
 	}
 
-	switch p.AckPolicy {
-	case nats.AckAllPolicy:
-		opts = append(opts, nats.AckAll())
-	case nats.AckExplicitPolicy:
-		opts = append(opts, nats.AckExplicit())
-	case nats.AckNonePolicy:
-		opts = append(opts, nats.AckNone())
-	}
-
-	opts = append(opts,
-		// Read the configured stream, and fail if the subject is not in it,
-		// rather than whatever stream the subject happens to map to: the
-		// stream identity in the position is that of this stream.
-		nats.BindStream(p.Stream),
-		nats.Context(ctx),
-		nats.PullMaxWaiting(p.BufferSize),
-	)
-
-	return opts, nil
+	return cfg, nil
 }
 
 // NewIterator creates new instance of the Iterator.
@@ -179,31 +170,96 @@ func NewIterator(ctx context.Context, nc internal.NATSClient, params IteratorPar
 	}
 	i.streamCreated = info.Created
 
-	if err := checkLegacyReplay(ctx, i.params, info); err != nil {
-		return nil, err
-	}
-
 	parsed, err := parsePosition(i.params.SDKPosition)
 	if err != nil {
 		return nil, fmt.Errorf("parse position: %w", err)
 	}
-	if !parsed.none && parsed.legacyConsumerSeq == nil {
-		if err := checkStream(ctx, i.jetstream, parsed.position, info, i.params); err != nil {
+
+	ci, err := i.jetstream.ConsumerInfo(i.params.Stream, i.params.Durable, nats.Context(ctx))
+	switch {
+	case err == nil:
+		// The durable consumer survived the stop (#215): resume from its
+		// state. It lives in the stream, so its delivered and acked
+		// sequences are those of this stream even if the stream was
+		// restored with it, and it held the stream's interest while the
+		// pipeline was stopped.
+		if err := checkExistingConsumer(ctx, ci, info, i.params); err != nil {
 			return nil, err
 		}
+	case errors.Is(err, nats.ErrConsumerNotFound):
+		// No consumer: a new pipeline, one written by a version that
+		// deleted its consumer on stop, or one whose consumer was removed.
+		// Resume from the position, after checking the stream against it.
+		if err := checkLegacyReplay(ctx, i.params, info); err != nil {
+			return nil, err
+		}
+		if !parsed.none && parsed.legacyConsumerSeq == nil {
+			if err := checkStream(ctx, i.jetstream, parsed.position, info, i.params); err != nil {
+				return nil, err
+			}
+		}
+
+		cfg, err := i.params.consumerConfig()
+		if err != nil {
+			return nil, fmt.Errorf("get consumer configuration: %w", err)
+		}
+		// Created here, not by PullSubscribe: nats.go deletes a consumer
+		// it created when the subscription is unsubscribed, which also
+		// happens when the Open context is cancelled. A consumer the
+		// source creates itself survives stops and restarts.
+		if _, err := i.jetstream.AddConsumer(i.params.Stream, cfg, nats.Context(ctx)); err != nil {
+			return nil, fmt.Errorf("create consumer %q on stream %q: %w", i.params.Durable, i.params.Stream, err)
+		}
+	default:
+		return nil, fmt.Errorf("get consumer %q of stream %q: %w", i.params.Durable, i.params.Stream, err)
 	}
 
-	subscriberOpts, err := i.params.getSubscriberOpts(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get consumer options: %w", err)
-	}
-
-	i.subscription, err = i.jetstream.PullSubscribe(i.params.Subject, i.params.Durable, subscriberOpts...)
+	i.subscription, err = i.jetstream.PullSubscribe(i.params.Subject, i.params.Durable,
+		nats.Bind(i.params.Stream, i.params.Durable),
+		nats.Context(ctx),
+	)
 	if err != nil || i.subscription == nil {
 		return nil, fmt.Errorf("pull subscribe: %w", err)
 	}
 
 	return i, nil
+}
+
+// checkExistingConsumer checks a durable consumer that already exists before
+// the source binds to it. It must read the configured subject with explicit
+// acks, as the source would have created it, and the stream must still hold
+// the first message the consumer has not acked: messages removed by limits
+// before the consumer delivered them were not read (nats.stream.truncated,
+// unless allowStreamGap).
+func checkExistingConsumer(ctx context.Context, ci *nats.ConsumerInfo, info *nats.StreamInfo, p IteratorParams) error {
+	if ci.Config.FilterSubject != p.Subject || ci.Config.AckPolicy != p.AckPolicy {
+		return newCodedError(CodeConsumerMismatch,
+			fmt.Sprintf("consumer %q of stream %q reads subject %q with ack policy %s, but the source is "+
+				"configured for subject %q with ack policy %s",
+				ci.Name, info.Config.Name, ci.Config.FilterSubject, ci.Config.AckPolicy, p.Subject, p.AckPolicy),
+			"use another durable name, or delete the consumer if no other application uses it", nil)
+	}
+
+	next := ci.AckFloor.Stream + 1
+	if next < info.State.FirstSeq {
+		if !p.AllowStreamGap {
+			return newCodedError(CodeStreamTruncated,
+				fmt.Sprintf("stream %q starts at sequence %d, but consumer %q has acked only up to sequence %d: "+
+					"messages were removed before they were read",
+					info.Config.Name, info.State.FirstSeq, ci.Name, ci.AckFloor.Stream),
+				"check whether records were lost; set allowStreamGap to true to continue from the first "+
+					"message left", nil)
+		}
+		sdk.Logger(ctx).Error().
+			Str("stream", info.Config.Name).
+			Str("consumer", ci.Name).
+			Uint64("first_seq", info.State.FirstSeq).
+			Uint64("next_seq", next).
+			Str("code", CodeStreamTruncated).
+			Msg("messages were removed before the consumer delivered them; continuing because allowStreamGap is true")
+	}
+
+	return nil
 }
 
 // HasNext checks is the iterator has messages.
@@ -223,7 +279,31 @@ func (i *Iterator) HasNext(ctx context.Context) bool {
 		return false
 	}
 
-	return ci.NumPending > 0
+	// NumPending counts messages never delivered. Messages delivered and not
+	// acked (NumAckPending) also wait for this source when it does not hold
+	// them: nak'd ones, and, with the consumer kept across stops, those a
+	// previous run read and nak'd or never acked. Without this a restart
+	// with nothing new published would never fetch them.
+	// guard: fetch-ack-pending tests=TestSource_InterestRetention_RedeliversUnacked
+	return ci.NumPending > 0 || ci.NumAckPending > i.held()
+}
+
+// held returns the number of deliveries this iterator returned as records and
+// has neither acked nor nak'd: the ack-pending messages it is responsible for.
+func (i *Iterator) held() int {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+
+	n := 0
+	for _, deliveries := range i.unacked {
+		for _, d := range deliveries {
+			if !d.nakd {
+				n++
+			}
+		}
+	}
+
+	return n
 }
 
 // Next returns the next record from the underlying messages channel.
@@ -347,7 +427,10 @@ func (i *Iterator) unAckAll() error {
 // Stop stops the Iterator, unsubscribes from a subject.
 func (i *Iterator) Stop() (err error) {
 	if i.subscription != nil {
-		// It deletes the consumer the subscription created as well. The
+		// The subscription is bound to a consumer the source created, so
+		// unsubscribing keeps the consumer (#215): an interest-retention
+		// stream keeps the messages published while the pipeline is
+		// stopped. The consumer is deleted by LifecycleOnDeleted. The
 		// subscription is bound to the context passed to Open, and nats.go
 		// unsubscribes it itself once that context is cancelled, which the
 		// SDK does when the source is stopped. By the time Teardown runs the
@@ -358,9 +441,19 @@ func (i *Iterator) Stop() (err error) {
 		}
 	}
 
-	// explicity not acking unackedMessages
+	// Nak what was read and not acked, so the kept consumer redelivers it.
 	if err := i.unAckAll(); err != nil {
 		return fmt.Errorf("not ack (when stopping): %w", err)
+	}
+
+	// Invariant 3: the consumer holds the stream's interest while the
+	// pipeline is stopped; only a consumer no later run can find is deleted.
+	// guard: keep-consumer tests=TestSource_InterestRetention_KeepsMessagesWhileStopped
+	if i.params.DeleteConsumerOnStop && i.jetstream != nil {
+		err := i.jetstream.DeleteConsumer(i.params.Stream, i.params.Durable)
+		if err != nil && !errors.Is(err, nats.ErrConsumerNotFound) && !errors.Is(err, nats.ErrConnectionClosed) {
+			return fmt.Errorf("delete consumer %q generated for this run: %w", i.params.Durable, err)
+		}
 	}
 
 	return nil
@@ -374,7 +467,7 @@ func (i *Iterator) Stop() (err error) {
 func checkLegacyReplay(ctx context.Context, p IteratorParams, info *nats.StreamInfo) error {
 	parsed, err := parsePosition(p.SDKPosition)
 	if err != nil || parsed.legacyConsumerSeq == nil {
-		return nil //nolint:nilerr // getSubscriberOpts reports the parse error
+		return nil //nolint:nilerr // consumerConfig reports the parse error
 	}
 
 	switch p.LegacyPosition {
