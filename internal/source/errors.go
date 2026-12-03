@@ -32,6 +32,10 @@ const (
 	CodePositionVersion = "nats.position.version"
 	// CodePositionInvalid: the position cannot be parsed.
 	CodePositionInvalid = "nats.position.invalid"
+	// CodePositionUnverifiable: the message at the position's sequence no
+	// longer exists, so the stream cannot be verified to be the one the
+	// position was read from, and allowUnverifiedPosition is false.
+	CodePositionUnverifiable = "nats.position.unverifiable"
 	// CodeStreamRecreated: the stream is not the one the position was read
 	// from: it was deleted and created again under the same name, or replaced
 	// by a restore from a backup that reuses sequences already read.

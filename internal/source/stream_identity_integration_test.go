@@ -103,7 +103,7 @@ func TestSource_Open_TruncatedStream(t *testing.T) {
 
 // TestSource_Open_StreamUnchanged checks that the identity checks do not
 // fire on a normal restart, including when messages before the position were
-// removed (a work-queue or limits stream dropping what was already read).
+// removed (retention dropping what was already read).
 func TestSource_Open_StreamUnchanged(t *testing.T) {
 	f := newResumeFixture(t)
 	f.publish(t, 1, 5)
@@ -113,9 +113,10 @@ func TestSource_Open_StreamUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	// Remove everything up to and including the last acked message.
-	if err := js.PurgeStream(f.stream, &nats.StreamPurgeRequest{Sequence: 4}); err != nil {
-		t.Fatalf("purge stream up to seq 4: %v", err)
+	// Remove the messages before the last acked one; the last acked message
+	// stays, so the position can be verified.
+	if err := js.PurgeStream(f.stream, &nats.StreamPurgeRequest{Sequence: 3}); err != nil {
+		t.Fatalf("purge stream up to seq 3: %v", err)
 	}
 
 	src, err := f.open(t, last, nil)
@@ -200,9 +201,55 @@ func TestSource_Open_TruncatedStream_AllowStreamGap(t *testing.T) {
 	}
 	f.publish(t, 6, 1)
 
-	src, err := f.open(t, last, map[string]string{"allowStreamGap": "true"})
+	// The purge also removed the message at the position, so the stream
+	// cannot be verified either: allowStreamGap alone is not enough.
+	_, err = f.open(t, last, map[string]string{"allowStreamGap": "true"})
+	expectCode(t, err, CodePositionUnverifiable)
+
+	src, err := f.open(t, last, map[string]string{"allowStreamGap": "true", "allowUnverifiedPosition": "true"})
 	if err != nil {
-		t.Fatalf("open with allowStreamGap: %v", err)
+		t.Fatalf("open with allowStreamGap and allowUnverifiedPosition: %v", err)
 	}
 	expectPayloads(t, "after gap", payloads(readAvailable(t, src)), 6)
+}
+
+// TestSource_Open_PositionMessageRemoved covers a restart after the message
+// at the position was removed (here by a delete; retention and work-queue
+// acks remove it the same way) while the stream's bounds still contain the
+// position. Nothing left in the stream proves it was not replaced by a
+// restore, so the source must refuse to start unless the operator opts in.
+func TestSource_Open_PositionMessageRemoved(t *testing.T) {
+	f := newResumeFixture(t)
+	f.publish(t, 1, 5)
+	last := readAndAck(t, f, 3) // stream_seq 3
+
+	js, err := f.conn.JetStream()
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	if err := js.DeleteMsg(f.stream, 3); err != nil {
+		t.Fatalf("delete message 3: %v", err)
+	}
+
+	_, err = f.open(t, last, nil)
+	expectCode(t, err, CodePositionUnverifiable)
+
+	src, err := f.open(t, last, map[string]string{"allowUnverifiedPosition": "true"})
+	if err != nil {
+		t.Fatalf("open with allowUnverifiedPosition: %v", err)
+	}
+	expectPayloads(t, "with allowUnverifiedPosition", payloads(readAvailable(t, src)), 4, 5)
+}
+
+// TestSource_Open_PositionMessageRemovedByRetention is the same refusal when
+// the stream's limits removed the message at the position.
+func TestSource_Open_PositionMessageRemovedByRetention(t *testing.T) {
+	f := newResumeFixtureWithLimit(t, 3)
+	f.publish(t, 1, 3)
+	last := readAndAck(t, f, 2) // stream_seq 2
+
+	f.publish(t, 4, 2) // retention keeps 3..5: message 2 is gone, 3 is next
+
+	_, err := f.open(t, last, nil)
+	expectCode(t, err, CodePositionUnverifiable)
 }

@@ -83,6 +83,10 @@ type IteratorParams struct {
 	// AllowStreamGap lets the source continue, with an error log, when
 	// messages after the position were removed before they were read.
 	AllowStreamGap bool
+	// AllowUnverifiedPosition lets the source start, with an error log, when
+	// the message at the position's sequence no longer exists, so the stream
+	// cannot be verified to be the one the position was read from.
+	AllowUnverifiedPosition bool
 }
 
 // getSubscriberOpts returns a NATS subscribe options based on the IteratorParams's fields.
@@ -184,7 +188,7 @@ func NewIterator(ctx context.Context, nc internal.NATSClient, params IteratorPar
 		return nil, fmt.Errorf("parse position: %w", err)
 	}
 	if !parsed.none && parsed.legacyConsumerSeq == nil {
-		if err := checkStream(ctx, i.jetstream, parsed.position, info, i.params.AllowStreamGap); err != nil {
+		if err := checkStream(ctx, i.jetstream, parsed.position, info, i.params); err != nil {
 			return nil, err
 		}
 	}
@@ -408,15 +412,17 @@ func checkLegacyReplay(ctx context.Context, p IteratorParams, info *nats.StreamI
 // messages then reuse sequences the source already read; that is detected by
 // reading the message at the position's sequence and comparing its
 // timestamp. When that message no longer exists (retention, a work-queue
-// stream, an individual delete), the sequence bounds still apply: a restored
-// stream whose last sequence is below the position fails, and one whose
-// first sequence is past the next record fails as truncated.
+// stream, an individual delete), nothing in the stream's state proves it is
+// still the stream the position was read from: a restored stream with the
+// same creation time and sequence bounds is indistinguishable. The source
+// then refuses to start (nats.position.unverifiable) unless the operator
+// opts in with allowUnverifiedPosition.
 func checkStream(
 	ctx context.Context,
 	js jetstreamSubscriber,
 	pos position,
 	info *nats.StreamInfo,
-	allowGap bool,
+	params IteratorParams,
 ) error {
 	name := info.Config.Name
 	fix := "check whether records were lost; reset the pipeline position to read the stream from the start"
@@ -440,9 +446,10 @@ func checkStream(
 	}
 
 	msg, err := js.GetMsg(name, pos.StreamSeq, nats.Context(ctx))
+	msgGone := false
 	switch {
 	case errors.Is(err, nats.ErrMsgNotFound):
-		// The message was removed; the bounds above and below decide.
+		msgGone = true
 	case err != nil:
 		return fmt.Errorf("get message %d of stream %q to verify the position: %w", pos.StreamSeq, name, err)
 	default:
@@ -458,25 +465,45 @@ func checkStream(
 
 	// guard: stream-truncated tests=TestSource_Open_TruncatedStream
 	if pos.StreamSeq+1 < info.State.FirstSeq {
-		if allowGap {
+		if !params.AllowStreamGap {
+			return newCodedError(CodeStreamTruncated,
+				fmt.Sprintf("stream %q starts at sequence %d, but the next record to read is at sequence %d: "+
+					"messages were removed (purged or aged out) before they were read",
+					name, info.State.FirstSeq, pos.StreamSeq+1),
+				"check whether records were lost (on a stream with several subjects the removed messages may "+
+					"belong to other subjects); set allowStreamGap to true to continue from the first message "+
+					"left, or reset the pipeline position", nil)
+		}
+		sdk.Logger(ctx).Error().
+			Str("stream", name).
+			Uint64("first_seq", info.State.FirstSeq).
+			Uint64("next_seq", pos.StreamSeq+1).
+			Str("code", CodeStreamTruncated).
+			Msg("messages after the position were removed before they were read; continuing from the " +
+				"first message left because allowStreamGap is true (the removed messages are not delivered)")
+	}
+
+	// guard: position-unverifiable tests=TestSource_Open_PositionMessageRemoved
+	if msgGone {
+		if params.AllowUnverifiedPosition {
 			sdk.Logger(ctx).Error().
 				Str("stream", name).
-				Uint64("first_seq", info.State.FirstSeq).
-				Uint64("next_seq", pos.StreamSeq+1).
-				Str("code", CodeStreamTruncated).
-				Msg("messages after the position were removed before they were read; continuing from the " +
-					"first message left because allowStreamGap is true (the removed messages are not delivered)")
+				Uint64("stream_seq", pos.StreamSeq).
+				Str("code", CodePositionUnverifiable).
+				Msg("the message at the position's sequence no longer exists, so the stream cannot be verified " +
+					"to be the one the position was read from; continuing because allowUnverifiedPosition is " +
+					"true (if the stream was restored from a backup, records may be skipped)")
 
 			return nil
 		}
 
-		return newCodedError(CodeStreamTruncated,
-			fmt.Sprintf("stream %q starts at sequence %d, but the next record to read is at sequence %d: "+
-				"messages were removed (purged or aged out) before they were read",
-				name, info.State.FirstSeq, pos.StreamSeq+1),
-			"check whether records were lost (on a stream with several subjects the removed messages may "+
-				"belong to other subjects); set allowStreamGap to true to continue from the first message "+
-				"left, or reset the pipeline position", nil)
+		return newCodedError(CodePositionUnverifiable,
+			fmt.Sprintf("message %d of stream %q no longer exists (removed by retention, a work queue or a "+
+				"delete), so the stream cannot be verified to be the one the position was read from: a stream "+
+				"restored from a backup would look the same, and resuming could skip records",
+				pos.StreamSeq, name),
+			"if the stream was not replaced since the pipeline stopped, set allowUnverifiedPosition to true; "+
+				"otherwise check whether records were lost and reset the pipeline position", nil)
 	}
 
 	return nil

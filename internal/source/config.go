@@ -80,6 +80,14 @@ type Config struct {
 	// subjects the removed messages may all belong to other subjects; this
 	// is the explicit opt-in for that case.
 	AllowStreamGap bool `json:"allowStreamGap" default:"false"`
+	// AllowUnverifiedPosition lets the source start when the message at its
+	// position no longer exists (removed by retention, a work-queue stream or
+	// a delete). Without that message the source cannot tell the stream from
+	// one restored from a backup, where resuming could skip records. By
+	// default the source stops with the error code nats.position.unverifiable.
+	// Set it only for a stream that is never replaced or restored, such as a
+	// work-queue stream, whose acked messages are always removed.
+	AllowUnverifiedPosition bool `json:"allowUnverifiedPosition" default:"false"`
 }
 
 // Validate is called by the SDK after the configuration is decoded. It fills
