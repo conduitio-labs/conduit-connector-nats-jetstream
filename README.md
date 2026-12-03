@@ -60,12 +60,15 @@ Do not downgrade to v0.3.x after a pipeline has written v2 positions: v0.3.x can
 
 ### Error codes
 
-Errors returned when the source starts carry a stable code at the start of the message.
+Errors returned when the source starts carry a stable code at the start of the message. The source checks the stream against the position at every start and stops, rather than continue, when it cannot tell that no record would be skipped.
 
 | code | meaning | what to do |
 | --- | --- | --- |
 | `nats.position.legacy` | The position was written by v0.3.x or earlier and `legacyPosition` is `fail`. | Set `legacyPosition` (see [Upgrading from v0.3.x](#upgrading-from-v03x)) or reset the position. |
 | `nats.position.legacy_history_gone` | `legacyPosition` is `replay`, but retention has removed the first messages of the stream. | Set `legacyPosition` to `replayRetained` if losing the removed messages is acceptable, or reset the position. |
+| `allowStreamGap`           | Start even when messages after the position were removed from the stream (purged or aged out) before they were read. Those messages are not delivered. See `nats.stream.truncated` under [Error codes](#error-codes). | false    | `false`                            |
+| `nats.stream.recreated` | The stream is not the one the position was read from: it was deleted and created again (new creation time), it ends before the position, or the message at the position's sequence is a different message (a restore from a backup that reuses sequences). Resuming would skip records. | Find out whether records were lost (for example whether a restore dropped messages that were never read), then reset the pipeline position. |
+| `nats.stream.truncated` | Messages after the position were removed (purged, or aged out by the stream's limits) before the source read them. | Find out whether records were lost. On a stream with several subjects, the removed messages may all belong to other subjects while this subject was idle: then set `allowStreamGap` to `true` to start at the first message left, or reset the pipeline position. |
 | `nats.position.version` | The position has a format version this connector does not know (written by a newer version). | Upgrade the connector to the version that wrote it. |
 | `nats.position.invalid` | The position cannot be parsed. | Reset the pipeline position. |
 

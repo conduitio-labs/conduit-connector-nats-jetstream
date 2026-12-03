@@ -32,6 +32,13 @@ const (
 	CodePositionVersion = "nats.position.version"
 	// CodePositionInvalid: the position cannot be parsed.
 	CodePositionInvalid = "nats.position.invalid"
+	// CodeStreamRecreated: the stream is not the one the position was read
+	// from: it was deleted and created again under the same name, or replaced
+	// by a restore from a backup that reuses sequences already read.
+	CodeStreamRecreated = "nats.stream.recreated"
+	// CodeStreamTruncated: messages after the position were removed from the
+	// stream (purged or aged out) before they were read.
+	CodeStreamTruncated = "nats.stream.truncated"
 )
 
 // CodedError is an error with a stable code, a message and a suggested fix.

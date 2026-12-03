@@ -36,6 +36,7 @@ type jetstreamSubscriber interface {
 	PullSubscribe(subj, durable string, opts ...nats.SubOpt) (*nats.Subscription, error)
 	UpdateConsumer(stream string, cfg *nats.ConsumerConfig, opts ...nats.JSOpt) (*nats.ConsumerInfo, error)
 	StreamInfo(stream string, opts ...nats.JSOpt) (*nats.StreamInfo, error)
+	GetMsg(name string, seq uint64, opts ...nats.JSOpt) (*nats.RawStreamMsg, error)
 }
 
 // delivery is one delivery of a message that was returned as a record and
@@ -79,6 +80,9 @@ type IteratorParams struct {
 	// LegacyPosition is what to do with a version 1 position: "fail" or
 	// "replay".
 	LegacyPosition string
+	// AllowStreamGap lets the source continue, with an error log, when
+	// messages after the position were removed before they were read.
+	AllowStreamGap bool
 }
 
 // getSubscriberOpts returns a NATS subscribe options based on the IteratorParams's fields.
@@ -173,6 +177,16 @@ func NewIterator(ctx context.Context, nc internal.NATSClient, params IteratorPar
 
 	if err := checkLegacyReplay(ctx, i.params, info); err != nil {
 		return nil, err
+	}
+
+	parsed, err := parsePosition(i.params.SDKPosition)
+	if err != nil {
+		return nil, fmt.Errorf("parse position: %w", err)
+	}
+	if !parsed.none && parsed.legacyConsumerSeq == nil {
+		if err := checkStream(ctx, i.jetstream, parsed.position, info, i.params.AllowStreamGap); err != nil {
+			return nil, err
+		}
 	}
 
 	subscriberOpts, err := i.params.getSubscriberOpts(ctx)
@@ -377,6 +391,92 @@ func checkLegacyReplay(ctx context.Context, p IteratorParams, info *nats.StreamI
 			Uint64("legacy_opt_seq", *parsed.legacyConsumerSeq).
 			Msg("replaying a v0.3.x position from the first message still in the stream " +
 				"(legacyPosition replayRetained); messages removed by retention are not delivered")
+	}
+
+	return nil
+}
+
+// checkStream fails closed when the stream cannot be the one pos was read
+// from, or when messages after pos were removed before they were read. In
+// both cases resuming would skip records without an error (invariant 2), so
+// the source stops with a coded error and leaves the decision to an operator.
+// External state that changed while the pipeline was stopped is never
+// silently accepted.
+//
+// A stream deleted and created again has a new creation time. A stream
+// restored from a backup keeps its creation time and its sequences, and new
+// messages then reuse sequences the source already read; that is detected by
+// reading the message at the position's sequence and comparing its
+// timestamp. When that message no longer exists (retention, a work-queue
+// stream, an individual delete), the sequence bounds still apply: a restored
+// stream whose last sequence is below the position fails, and one whose
+// first sequence is past the next record fails as truncated.
+func checkStream(
+	ctx context.Context,
+	js jetstreamSubscriber,
+	pos position,
+	info *nats.StreamInfo,
+	allowGap bool,
+) error {
+	name := info.Config.Name
+	fix := "check whether records were lost; reset the pipeline position to read the stream from the start"
+
+	// guard: stream-recreated tests=TestSource_Open_RecreatedStream
+	if !info.Created.Equal(pos.StreamCreated) {
+		return newCodedError(CodeStreamRecreated,
+			fmt.Sprintf("stream %q was created at %s, but the position was read from a stream created at %s: "+
+				"the stream was deleted and created again",
+				name, info.Created.Format(time.RFC3339Nano), pos.StreamCreated.Format(time.RFC3339Nano)),
+			fix, nil)
+	}
+
+	// guard: stream-rewound tests=TestSource_Open_PositionPastLastSeq
+	if info.State.LastSeq < pos.StreamSeq {
+		return newCodedError(CodeStreamRecreated,
+			fmt.Sprintf("stream %q ends at sequence %d, before the position's sequence %d: "+
+				"the stream was replaced (for example restored from an older backup)",
+				name, info.State.LastSeq, pos.StreamSeq),
+			fix, nil)
+	}
+
+	msg, err := js.GetMsg(name, pos.StreamSeq, nats.Context(ctx))
+	switch {
+	case errors.Is(err, nats.ErrMsgNotFound):
+		// The message was removed; the bounds above and below decide.
+	case err != nil:
+		return fmt.Errorf("get message %d of stream %q to verify the position: %w", pos.StreamSeq, name, err)
+	default:
+		// guard: stream-restored tests=TestSource_Open_RestoredStream
+		if !msg.Time.Equal(pos.MsgTime) {
+			return newCodedError(CodeStreamRecreated,
+				fmt.Sprintf("message %d of stream %q was stored at %s, but the position's message was stored "+
+					"at %s: the stream was replaced (for example restored from a backup) and the sequence reused",
+					pos.StreamSeq, name, msg.Time.Format(time.RFC3339Nano), pos.MsgTime.Format(time.RFC3339Nano)),
+				fix, nil)
+		}
+	}
+
+	// guard: stream-truncated tests=TestSource_Open_TruncatedStream
+	if pos.StreamSeq+1 < info.State.FirstSeq {
+		if allowGap {
+			sdk.Logger(ctx).Error().
+				Str("stream", name).
+				Uint64("first_seq", info.State.FirstSeq).
+				Uint64("next_seq", pos.StreamSeq+1).
+				Str("code", CodeStreamTruncated).
+				Msg("messages after the position were removed before they were read; continuing from the " +
+					"first message left because allowStreamGap is true (the removed messages are not delivered)")
+
+			return nil
+		}
+
+		return newCodedError(CodeStreamTruncated,
+			fmt.Sprintf("stream %q starts at sequence %d, but the next record to read is at sequence %d: "+
+				"messages were removed (purged or aged out) before they were read",
+				name, info.State.FirstSeq, pos.StreamSeq+1),
+			"check whether records were lost (on a stream with several subjects the removed messages may "+
+				"belong to other subjects); set allowStreamGap to true to continue from the first message "+
+				"left, or reset the pipeline position", nil)
 	}
 
 	return nil

@@ -73,6 +73,13 @@ type Config struct {
 	// "replayRetained" re-reads from the first message still in the stream,
 	// accepting that messages already removed by retention are not delivered.
 	LegacyPosition string `json:"legacyPosition" validate:"inclusion=fail|replay|replayRetained" default:"fail"`
+	// AllowStreamGap lets the source start when messages after its position
+	// were removed from the stream (purged or aged out) before they were
+	// read. Those messages are not delivered. By default the source stops
+	// with the error code nats.stream.truncated. On a stream with several
+	// subjects the removed messages may all belong to other subjects; this
+	// is the explicit opt-in for that case.
+	AllowStreamGap bool `json:"allowStreamGap" default:"false"`
 }
 
 // Validate is called by the SDK after the configuration is decoded. It fills

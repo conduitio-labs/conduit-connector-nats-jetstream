@@ -35,6 +35,17 @@ specification:
         validations:
           - type: inclusion
             value: explicit,none,all
+      - name: allowStreamGap
+        description: |-
+          AllowStreamGap lets the source start when messages after its position
+          were removed from the stream (purged or aged out) before they were
+          read. Those messages are not delivered. By default the source stops
+          with the error code nats.stream.truncated. On a stream with several
+          subjects the removed messages may all belong to other subjects; this
+          is the explicit opt-in for that case.
+        type: bool
+        default: "false"
+        validations: []
       - name: bufferSize
         description: |-
           BufferSize is a buffer size for consumed messages.

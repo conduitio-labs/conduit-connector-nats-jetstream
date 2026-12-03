@@ -71,6 +71,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		DeliverPolicy:  s.config.NATSDeliverPolicy(),
 		AckPolicy:      s.config.NATSAckPolicy(),
 		LegacyPosition: s.config.LegacyPosition,
+		AllowStreamGap: s.config.AllowStreamGap,
 	})
 	if err != nil {
 		return fmt.Errorf("init jetstream iterator: %w", err)
