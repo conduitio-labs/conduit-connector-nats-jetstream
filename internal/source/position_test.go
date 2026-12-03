@@ -15,126 +15,80 @@
 package source
 
 import (
-	"reflect"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/matryer/is"
 )
 
-func Test_position_marshalPosition(t *testing.T) {
-	tests := []struct {
-		name    string
-		fields  position
-		want    opencdc.Position
-		wantErr bool
-	}{
-		{
-			name: "success, all fields",
-			fields: position{
-				OptSeq: 32,
-			},
-			want: opencdc.Position(
-				`{"opt_seq":32}`,
-			),
-			wantErr: false,
-		},
-		{
-			name:   "success, empty",
-			fields: position{},
-			want: opencdc.Position(
-				`{"opt_seq":0}`,
-			),
-			wantErr: false,
-		},
+func TestPosition_RoundTrip(t *testing.T) {
+	is := is.New(t)
+
+	created := time.Date(2026, 12, 3, 10, 0, 0, 123456789, time.UTC)
+	p := position{StreamSeq: 42, StreamCreated: created}
+
+	sdkPos, err := p.marshalSDKPosition()
+	is.NoErr(err)
+	is.Equal(string(sdkPos), `{"v":2,"stream_seq":42,"stream_created":"2026-12-03T10:00:00.123456789Z"}`)
+
+	got, err := parsePosition(sdkPos)
+	is.NoErr(err)
+	is.True(!got.none)
+	is.True(got.legacyConsumerSeq == nil)
+	is.Equal(got.position.Version, positionVersion)
+	is.Equal(got.position.StreamSeq, uint64(42))
+	is.True(got.position.StreamCreated.Equal(created))
+}
+
+func TestParsePosition_None(t *testing.T) {
+	is := is.New(t)
+
+	for _, pos := range []opencdc.Position{nil, {}} {
+		got, err := parsePosition(pos)
+		is.NoErr(err)
+		is.True(got.none)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			p := position{
-				OptSeq: tt.fields.OptSeq,
-			}
+}
 
-			got, err := p.marshalSDKPosition()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("position.marshalPosition() error = %v, wantErr %v", err, tt.wantErr)
+// TestParsePosition_Legacy covers positions written by connector v0.3.x and
+// earlier. They must be recognised as legacy, never read as a stream
+// sequence.
+func TestParsePosition_Legacy(t *testing.T) {
+	for _, raw := range []string{`{"opt_seq":7}`, `{"opt_seq":0}`} {
+		t.Run(raw, func(t *testing.T) {
+			is := is.New(t)
 
-				return
-			}
-
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("position.marshalPosition() = %v, want %v", string(got), string(tt.want))
-			}
+			got, err := parsePosition(opencdc.Position(raw))
+			is.NoErr(err)
+			is.True(got.legacyConsumerSeq != nil)
+			is.Equal(got.position, position{})
 		})
 	}
 }
 
-func Test_parsePosition(t *testing.T) {
-	type args struct {
-		sdkPosition opencdc.Position
-	}
+func TestParsePosition_Errors(t *testing.T) {
 	tests := []struct {
-		name    string
-		args    args
-		want    position
-		wantErr bool
+		raw  string
+		code string
 	}{
-		{
-			name: "success, all fields",
-			args: args{
-				sdkPosition: opencdc.Position([]byte(
-					`{"opt_seq":32}`,
-				)),
-			},
-			want: position{
-				OptSeq: 32,
-			},
-			wantErr: false,
-		},
-		{
-			name: "success, empty",
-			args: args{
-				sdkPosition: opencdc.Position([]byte(
-					`{}`,
-				)),
-			},
-			want: position{
-				OptSeq: 0,
-			},
-			wantErr: false,
-		},
-		{
-			name: "success, position is nil",
-			args: args{
-				sdkPosition: opencdc.Position(nil),
-			},
-			want: position{
-				OptSeq: 0,
-			},
-			wantErr: false,
-		},
-		{
-			name: "fail, wrong field type",
-			args: args{
-				sdkPosition: opencdc.Position([]byte(
-					`{"opt_seq":"32"}`,
-				)),
-			},
-			want:    position{},
-			wantErr: true,
-		},
+		{raw: `not json`, code: CodePositionInvalid},
+		{raw: `{"v":3,"stream_seq":1,"stream_created":"2026-12-03T10:00:00Z"}`, code: CodePositionVersion},
+		{raw: `{"v":1}`, code: CodePositionVersion},
+		{raw: `{}`, code: CodePositionVersion},
+		{raw: `{"v":2,"stream_created":"2026-12-03T10:00:00Z"}`, code: CodePositionInvalid},
+		{raw: `{"v":2,"stream_seq":5}`, code: CodePositionInvalid},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := parsePosition(tt.args.sdkPosition)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("parsePosition() error = %v, wantErr %v", err, tt.wantErr)
+		t.Run(tt.raw, func(t *testing.T) {
+			is := is.New(t)
 
-				return
-			}
-
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("parsePosition() = %v, want %v", got, tt.want)
-			}
+			_, err := parsePosition(opencdc.Position(tt.raw))
+			var coded *CodedError
+			is.True(errors.As(err, &coded))
+			is.Equal(coded.Code, tt.code)
 		})
 	}
 }

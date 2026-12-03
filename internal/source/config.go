@@ -35,6 +35,9 @@ const (
 	ackPolicyExplicit = "explicit"
 	ackPolicyNone     = "none"
 	ackPolicyAll      = "all"
+
+	// legacyPositionReplay is the legacyPosition value that replays the stream.
+	legacyPositionReplay = "replay"
 )
 
 // Config holds source specific configurable values.
@@ -57,6 +60,14 @@ type Config struct {
 	DeliverPolicy string `json:"deliverPolicy" validate:"inclusion=all|new" default:"all"`
 	// AckPolicy defines how messages should be acknowledged.
 	AckPolicy string `json:"ackPolicy" validate:"inclusion=explicit|none|all" default:"explicit"`
+	// LegacyPosition is what the source does when it resumes from a position
+	// written by connector v0.3.x or earlier ({"opt_seq":N}). Those positions
+	// hold a consumer sequence, from which the last acked message cannot be
+	// found without the risk of skipping records. "fail" stops with the error
+	// code nats.position.legacy. "replay" re-reads the stream from its first
+	// message: no record is skipped, and records already delivered are
+	// delivered again.
+	LegacyPosition string `json:"legacyPosition" validate:"inclusion=fail|replay" default:"fail"`
 }
 
 // Validate is called by the SDK after the configuration is decoded. It fills

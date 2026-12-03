@@ -16,6 +16,7 @@ package internal
 
 import (
 	"context"
+	"time"
 
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/nats-io/nats.go"
@@ -62,8 +63,13 @@ func ReconnectCallback(ctx context.Context, callbackFn nats.ConnHandler) nats.Co
 	}
 }
 
-func ClosedCallback(ctx context.Context) nats.ConnHandler {
+// ClosedCallback logs that the connection was closed and then closes done.
+// nats.go runs it asynchronously after Close returns, and it is the last
+// callback it dispatches for the connection, so a caller that waits for done
+// knows no callback will log with ctx afterwards.
+func ClosedCallback(ctx context.Context, done chan<- struct{}) nats.ConnHandler {
 	return func(c *nats.Conn) {
+		defer close(done)
 		sdk.Logger(ctx).
 			Warn().
 			Str("connection_name", c.Opts.Name).
@@ -84,5 +90,21 @@ func DiscoveredServersCallback(ctx context.Context) nats.ConnHandler {
 			Str("server_name", c.ConnectedServerName()).
 			Strs("servers", c.Servers()).
 			Msg("servers have been discovered")
+	}
+}
+
+// closeCallbackTimeout bounds how long WaitClosed waits for the closed
+// callback.
+const closeCallbackTimeout = 5 * time.Second
+
+// WaitClosed waits until the closed callback set with ClosedCallback has run,
+// or closeCallbackTimeout has passed.
+func WaitClosed(done <-chan struct{}) {
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(closeCallbackTimeout):
 	}
 }

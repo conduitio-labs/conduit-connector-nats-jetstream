@@ -1,0 +1,57 @@
+// Copyright © 2022 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package source
+
+import "fmt"
+
+// Stable error codes returned by the source. They are part of the connector's
+// public contract: tools and operators match on the code, not on the message.
+const (
+	// CodePositionLegacy: the position was written in the version 1 format,
+	// which cannot be resumed without the risk of skipping records, and
+	// legacyPosition is "fail".
+	CodePositionLegacy = "nats.position.legacy"
+	// CodePositionVersion: the position has a format version this code does
+	// not know.
+	CodePositionVersion = "nats.position.version"
+	// CodePositionInvalid: the position cannot be parsed.
+	CodePositionInvalid = "nats.position.invalid"
+)
+
+// CodedError is an error with a stable code, a message and a suggested fix.
+type CodedError struct {
+	Code string
+	Msg  string
+	Fix  string
+	Err  error
+}
+
+func newCodedError(code, msg, fix string, err error) *CodedError {
+	return &CodedError{Code: code, Msg: msg, Fix: fix, Err: err}
+}
+
+func (e *CodedError) Error() string {
+	s := fmt.Sprintf("%s: %s", e.Code, e.Msg)
+	if e.Fix != "" {
+		s += " (fix: " + e.Fix + ")"
+	}
+	if e.Err != nil {
+		s += ": " + e.Err.Error()
+	}
+
+	return s
+}
+
+func (e *CodedError) Unwrap() error { return e.Err }

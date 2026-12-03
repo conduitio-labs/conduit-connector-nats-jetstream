@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +35,18 @@ const fetchSize = 1
 type jetstreamSubscriber interface {
 	PullSubscribe(subj, durable string, opts ...nats.SubOpt) (*nats.Subscription, error)
 	UpdateConsumer(stream string, cfg *nats.ConsumerConfig, opts ...nats.JSOpt) (*nats.ConsumerInfo, error)
+	StreamInfo(stream string, opts ...nats.JSOpt) (*nats.StreamInfo, error)
+}
+
+// delivery is one delivery of a message that was returned as a record and
+// not acked yet. A message is delivered more than once when it is nak'd (or
+// its ack wait expires) and the server redelivers it.
+type delivery struct {
+	msg *nats.Msg
+	// nakd is true once the delivery was nak'd. The record was already handed
+	// to Conduit, which still acks it; that ack has nothing left to ack on
+	// the server, and the redelivered copy is acked by its own ack.
+	nakd bool
 }
 
 // Iterator is a iterator for JetStream communication model.
@@ -41,11 +54,16 @@ type jetstreamSubscriber interface {
 type Iterator struct {
 	mu sync.RWMutex
 
-	nc            internal.NATSClient
-	jetstream     jetstreamSubscriber
-	unackMessages map[uint64]*nats.Msg
+	nc        internal.NATSClient
+	jetstream jetstreamSubscriber
+	// unacked holds, per stream sequence, the deliveries returned as records
+	// and not acked yet, in the order they were returned. Conduit acks records
+	// in the order it received them, so an ack always belongs to the oldest
+	// delivery of its stream sequence.
+	unacked       map[uint64][]*delivery
 	subscription  *nats.Subscription
 	params        IteratorParams
+	streamCreated time.Time
 }
 
 // IteratorParams contains incoming params for the NewIterator function.
@@ -58,25 +76,50 @@ type IteratorParams struct {
 	SDKPosition    opencdc.Position
 	DeliverPolicy  nats.DeliverPolicy
 	AckPolicy      nats.AckPolicy
+	// LegacyPosition is what to do with a version 1 position: "fail" or
+	// "replay".
+	LegacyPosition string
 }
 
 // getSubscriberOpts returns a NATS subscribe options based on the IteratorParams's fields.
 func (p IteratorParams) getSubscriberOpts(ctx context.Context) ([]nats.SubOpt, error) {
 	var opts []nats.SubOpt
 
-	position, err := parsePosition(p.SDKPosition)
+	parsed, err := parsePosition(p.SDKPosition)
 	if err != nil {
 		return nil, fmt.Errorf("parse position: %w", err)
 	}
 
-	// if the position has a non-zero OptSeq
-	// the connector will start consuming from that position
-	if position.OptSeq != 0 {
-		// add 1 to the sequence in order to skip the consumed message at this position
-		// and start consuming new messages
-		// deliverPolicy in this case will become a DeliverByStartSequencePolicy.
-		opts = append(opts, nats.StartSequence(position.OptSeq+1))
-	} else {
+	switch {
+	case parsed.legacyConsumerSeq != nil:
+		// Invariant 2: a restart never skips records. A version 1 position
+		// holds a consumer sequence, and no stream sequence can be derived
+		// from it that is proven not to be past the last acked record (a
+		// redelivery makes the consumer sequence larger than the stream
+		// sequence). Either stop, or start from the first message of the
+		// stream, which delivers records again but skips none.
+		// guard: legacy-position-fail tests=TestSource_Resume_LegacyPosition
+		if p.LegacyPosition != legacyPositionReplay {
+			return nil, newCodedError(CodePositionLegacy,
+				fmt.Sprintf("position {\"opt_seq\":%d} was written by connector v0.3.x or earlier "+
+					"and holds a consumer sequence, which cannot be resumed without the risk of skipping records",
+					*parsed.legacyConsumerSeq),
+				`set legacyPosition to "replay" to re-read the stream from its first message `+
+					`(records already delivered are delivered again), or reset the pipeline position`, nil)
+		}
+		// DeliverAll, not the configured deliver policy: with "new" a replay
+		// would skip everything already in the stream.
+		opts = append(opts, nats.DeliverAll())
+	case !parsed.none:
+		// Invariant 2: resume after the last acked record. StreamSeq is the
+		// stream sequence of that record, and StartSequence sets the
+		// consumer's deliver policy to DeliverByStartSequence with
+		// OptStartSeq = StreamSeq+1: delivery starts at the first message of
+		// the subject at or after that stream sequence
+		// (https://docs.nats.io/nats-concepts/jetstream/consumers#deliverpolicy).
+		// guard: resume-stream-seq tests=TestSource_Resume_AfterRedelivery
+		opts = append(opts, nats.StartSequence(parsed.position.StreamSeq+1))
+	default:
 		switch p.DeliverPolicy {
 		case nats.DeliverAllPolicy:
 			opts = append(opts, nats.DeliverAll())
@@ -95,6 +138,10 @@ func (p IteratorParams) getSubscriberOpts(ctx context.Context) ([]nats.SubOpt, e
 	}
 
 	opts = append(opts,
+		// Read the configured stream, and fail if the subject is not in it,
+		// rather than whatever stream the subject happens to map to: the
+		// stream identity in the position is that of this stream.
+		nats.BindStream(p.Stream),
 		nats.Context(ctx),
 		nats.PullMaxWaiting(p.BufferSize),
 	)
@@ -111,11 +158,17 @@ func NewIterator(ctx context.Context, nc internal.NATSClient, params IteratorPar
 	}
 
 	var err error
-	i.unackMessages = make(map[uint64]*nats.Msg, i.params.BufferSize)
+	i.unacked = make(map[uint64][]*delivery, i.params.BufferSize)
 	i.jetstream, err = nc.JetStream()
 	if err != nil {
 		return nil, fmt.Errorf("get jetstream context: %w", err)
 	}
+
+	info, err := i.jetstream.StreamInfo(i.params.Stream, nats.Context(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("get info of stream %q: %w", i.params.Stream, err)
+	}
+	i.streamCreated = info.Created
 
 	subscriberOpts, err := i.params.getSubscriberOpts(ctx)
 	if err != nil {
@@ -176,14 +229,15 @@ func (i *Iterator) Next(ctx context.Context) (opencdc.Record, error) {
 				)
 		}
 
-		position, err := parsePosition(sdkRecord.Position)
-		if err != nil {
-			return opencdc.Record{}, fmt.Errorf("convert record to position: %w", err)
-		}
-
 		if i.params.AckPolicy != nats.AckNonePolicy {
+			meta, err := msg.Metadata()
+			if err != nil {
+				return opencdc.Record{}, fmt.Errorf("get message metadata: %w", err)
+			}
+
 			i.mu.Lock()
-			i.unackMessages[position.OptSeq] = msg
+			seq := meta.Sequence.Stream
+			i.unacked[seq] = append(i.unacked[seq], &delivery{msg: msg})
 			i.mu.Unlock()
 		}
 
@@ -191,52 +245,77 @@ func (i *Iterator) Next(ctx context.Context) (opencdc.Record, error) {
 	}
 }
 
-// Ack acknowledges a message at the given position.
+// Ack acknowledges the record at the given position. It acks the oldest
+// unacked delivery of that stream sequence; when that delivery was nak'd
+// there is nothing left to ack on the server, and the ack only retires it.
 func (i *Iterator) Ack(sdkPosition opencdc.Position) error {
 	// if ack policy is 'none' just return nil here
 	if i.params.AckPolicy == nats.AckNonePolicy {
 		return nil
 	}
 
+	parsed, err := parsePosition(sdkPosition)
+	if err != nil {
+		return fmt.Errorf("parse position to ack: %w", err)
+	}
+	if parsed.none || parsed.legacyConsumerSeq != nil {
+		return fmt.Errorf("ack position %q: not a position returned by this source", string(sdkPosition))
+	}
+	seq := parsed.position.StreamSeq
+
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	position, err := parsePosition(sdkPosition)
-	if err != nil {
-		return fmt.Errorf("could not find record at position: %w", err)
+	deliveries := i.unacked[seq]
+	if len(deliveries) == 0 {
+		return fmt.Errorf("could not find message at stream sequence %d to ack", seq)
 	}
 
-	msg, ok := i.unackMessages[position.OptSeq]
-	if !ok {
-		return fmt.Errorf("could not find message at position: %d not avaiable to ack", position)
+	d := deliveries[0]
+	if !d.nakd {
+		// Invariant 1: the message is acked only when Conduit acks its record.
+		if err := d.msg.Ack(); err != nil {
+			return fmt.Errorf("ack message at stream sequence %d: %w", seq, err)
+		}
 	}
 
-	if err := msg.Ack(); err != nil {
-		return fmt.Errorf("ack message: %w", err)
+	if len(deliveries) == 1 {
+		delete(i.unacked, seq)
+	} else {
+		i.unacked[seq] = deliveries[1:]
 	}
-
-	// remove acknowledged message from the slice
-	delete(i.unackMessages, position.OptSeq)
 
 	return nil
 }
 
-// unAckAll naks every message that was read but not acked, so the server
-// redelivers it, and forgets it. It runs from the disconnect handler and again
-// from Stop, so a message must be nak'd once only: a second Nak fails with
-// nats.ErrMsgAlreadyAckd. A record is never lost by a failed nak here: the
-// next Open resumes from the position of the last acked record
-// (StartSequence(optSeq+1)), not from the consumer's state.
+// unAckAll naks every delivery that was returned as a record and not acked or
+// nak'd yet, in stream order, so the server redelivers the messages in the
+// order they were read (invariant 4). It runs from the disconnect handler and
+// again from Stop; a delivery is nak'd once only. The records stay pending
+// until Conduit acks them (see Ack). A failed nak does not lose a record: the
+// message is redelivered when its ack wait expires, and the next Open resumes
+// from the stream sequence of the last acked record.
 func (i *Iterator) unAckAll() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	seqs := make([]uint64, 0, len(i.unacked))
+	for seq := range i.unacked {
+		seqs = append(seqs, seq)
+	}
+	slices.Sort(seqs)
+
 	var errs []error
-	for seq, msg := range i.unackMessages {
-		if err := msg.Nak(); err != nil && !errors.Is(err, nats.ErrMsgAlreadyAckd) {
-			errs = append(errs, fmt.Errorf("nak message %d: %w", seq, err))
+	for _, seq := range seqs {
+		for _, d := range i.unacked[seq] {
+			if d.nakd {
+				continue
+			}
+			d.nakd = true
+			if err := d.msg.Nak(); err != nil && !errors.Is(err, nats.ErrMsgAlreadyAckd) {
+				errs = append(errs, fmt.Errorf("nak message at stream sequence %d: %w", seq, err))
+			}
 		}
-		delete(i.unackMessages, seq)
 	}
 
 	return errors.Join(errs...)
@@ -298,7 +377,8 @@ func (i *Iterator) messageToRecord(msg *nats.Msg) (opencdc.Record, error) {
 // getMessagePosition returns a position of a message in the form of opencdc.Position.
 func (i *Iterator) getMessagePosition(metadata *nats.MsgMetadata) (opencdc.Position, error) {
 	position := position{
-		OptSeq: metadata.Sequence.Consumer,
+		StreamSeq:     metadata.Sequence.Stream,
+		StreamCreated: i.streamCreated,
 	}
 
 	sdkPosition, err := position.marshalSDKPosition()

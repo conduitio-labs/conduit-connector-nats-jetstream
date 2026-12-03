@@ -17,18 +17,43 @@ package source
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 )
 
-// position defines a position model for the JetStream iterator.
+// positionVersion is the version of the position format this connector
+// writes.
+//
+// Version 1 (unversioned, `{"opt_seq":N}`, written up to v0.3.x) held the
+// consumer sequence of the message. That is not a stream sequence: it grows
+// with every redelivery and restarts at 1 for every new consumer, so resuming
+// from it as a stream sequence could skip records. Version 1 positions cannot
+// be mapped to a stream sequence and are handled by the legacyPosition
+// setting (see getSubscriberOpts).
+//
+// Version 2 holds the stream sequence of the message, which identifies it in
+// the stream for as long as the stream exists, and the creation time of the
+// stream, which identifies the stream itself.
+const positionVersion = 2
+
+// position is the position of a record in a JetStream stream.
 type position struct {
-	// OptSeq is a position of a message in a stream.
-	OptSeq uint64 `json:"opt_seq"`
+	// Version is the position format version, positionVersion when written by
+	// this code.
+	Version int `json:"v"`
+	// StreamSeq is the stream sequence of the message.
+	StreamSeq uint64 `json:"stream_seq"`
+	// StreamCreated is the creation time of the stream the message was read
+	// from. A stream that is deleted and created again under the same name
+	// gets a new creation time.
+	StreamCreated time.Time `json:"stream_created"`
 }
 
-// marshalPosition marshals the underlying position into a opencdc.Position as JSON bytes.
+// marshalSDKPosition marshals the position, stamped with positionVersion.
 func (p position) marshalSDKPosition() (opencdc.Position, error) {
+	p.Version = positionVersion
+
 	positionBytes, err := json.Marshal(p)
 	if err != nil {
 		return nil, fmt.Errorf("marshal position: %w", err)
@@ -37,17 +62,56 @@ func (p position) marshalSDKPosition() (opencdc.Position, error) {
 	return opencdc.Position(positionBytes), nil
 }
 
-// parsePosition converts an opencdc.Position into a position.
-func parsePosition(sdkPosition opencdc.Position) (position, error) {
-	var p position
+// parsedPosition is the result of parsing an SDK position.
+type parsedPosition struct {
+	// position is set when the position is in the current format.
+	position position
+	// none is true when there is no position (a new pipeline).
+	none bool
+	// legacyConsumerSeq is set when the position is in the version 1 format;
+	// it holds the consumer sequence that format stored.
+	legacyConsumerSeq *uint64
+}
 
-	if sdkPosition == nil {
-		return p, nil
+// parsePosition parses an SDK position written by this connector, in the
+// current format or in the version 1 format. Any other version is an error
+// with code CodePositionVersion: a position this code does not understand is
+// never guessed at.
+func parsePosition(sdkPosition opencdc.Position) (parsedPosition, error) {
+	if len(sdkPosition) == 0 {
+		return parsedPosition{none: true}, nil
 	}
 
-	if err := json.Unmarshal(sdkPosition, &p); err != nil {
-		return position{}, fmt.Errorf("unmarshal opencdc.Position into Position: %w", err)
+	var raw struct {
+		Version       *int      `json:"v"`
+		StreamSeq     uint64    `json:"stream_seq"`
+		StreamCreated time.Time `json:"stream_created"`
+		OptSeq        *uint64   `json:"opt_seq"`
+	}
+	if err := json.Unmarshal(sdkPosition, &raw); err != nil {
+		return parsedPosition{}, newCodedError(CodePositionInvalid,
+			fmt.Sprintf("position %q is not valid JSON", string(sdkPosition)),
+			"the position was not written by this connector; reset the pipeline position", err)
 	}
 
-	return p, nil
+	switch {
+	case raw.Version == nil && raw.OptSeq != nil:
+		return parsedPosition{legacyConsumerSeq: raw.OptSeq}, nil
+	case raw.Version != nil && *raw.Version == positionVersion:
+		if raw.StreamSeq == 0 || raw.StreamCreated.IsZero() {
+			return parsedPosition{}, newCodedError(CodePositionInvalid,
+				fmt.Sprintf("position %q has no stream sequence or stream creation time", string(sdkPosition)),
+				"the position was not written by this connector; reset the pipeline position", nil)
+		}
+
+		return parsedPosition{position: position{
+			Version:       *raw.Version,
+			StreamSeq:     raw.StreamSeq,
+			StreamCreated: raw.StreamCreated,
+		}}, nil
+	default:
+		return parsedPosition{}, newCodedError(CodePositionVersion,
+			fmt.Sprintf("position %q has an unsupported format version", string(sdkPosition)),
+			"upgrade the connector to the version that wrote this position", nil)
+	}
 }

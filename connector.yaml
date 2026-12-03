@@ -80,6 +80,20 @@ specification:
         type: string
         default: ""
         validations: []
+      - name: legacyPosition
+        description: |-
+          LegacyPosition is what the source does when it resumes from a position
+          written by connector v0.3.x or earlier ({"opt_seq":N}). Those positions
+          hold a consumer sequence, from which the last acked message cannot be
+          found without the risk of skipping records. "fail" stops with the error
+          code nats.position.legacy. "replay" re-reads the stream from its first
+          message: no record is skipped, and records already delivered are
+          delivered again.
+        type: string
+        default: fail
+        validations:
+          - type: inclusion
+            value: fail,replay
       - name: maxReconnects
         description: |-
           MaxReconnects sets the number of reconnect attempts that will be

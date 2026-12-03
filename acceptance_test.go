@@ -78,12 +78,13 @@ func beforeTest(sourceCfg, destCfg map[string]string) func(t *testing.T) {
 		conn, err := test.GetTestConnection()
 		is.NoErr(err)
 
-		streamName := sourceCfg["stream"] + "-" + uuid.New().String()
+		streamName := "test-" + uuid.New().String()
 		subject := t.Name() + uuid.New().String()
 
 		err = test.CreateTestStream(conn, streamName, []string{subject})
 		is.NoErr(err)
 
+		sourceCfg["stream"] = streamName
 		sourceCfg["subject"] = subject
 		destCfg["subject"] = subject
 	}

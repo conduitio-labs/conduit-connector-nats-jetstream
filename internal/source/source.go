@@ -28,6 +28,9 @@ import (
 type Source struct {
 	sdk.UnimplementedSource
 
+	// closed is closed by the connection's closed callback.
+	closed chan struct{}
+
 	config   Config
 	nc       internal.NATSClient
 	iterator *Iterator
@@ -55,6 +58,8 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		return fmt.Errorf("connect to NATS: %w", err)
 	}
 	s.nc = conn
+	s.closed = make(chan struct{})
+	conn.SetClosedHandler(internal.ClosedCallback(ctx, s.closed))
 
 	s.iterator, err = NewIterator(ctx, s.nc, IteratorParams{
 		BufferSize:     s.config.BufferSize,
@@ -65,6 +70,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		SDKPosition:    position,
 		DeliverPolicy:  s.config.NATSDeliverPolicy(),
 		AckPolicy:      s.config.NATSAckPolicy(),
+		LegacyPosition: s.config.LegacyPosition,
 	})
 	if err != nil {
 		return fmt.Errorf("init jetstream iterator: %w", err)
@@ -80,7 +86,6 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 	conn.SetReconnectHandler(internal.ReconnectCallback(ctx, func(*nats.Conn) {
 		s.iterator, err = NewIterator(ctx, conn, s.iterator.params)
 	}))
-	conn.SetClosedHandler(internal.ClosedCallback(ctx))
 	conn.SetDiscoveredServersHandler(internal.DiscoveredServersCallback(ctx))
 
 	return nil
@@ -117,6 +122,8 @@ func (s *Source) Teardown(context.Context) error {
 	if s.nc != nil {
 		// closing nats connection
 		s.nc.Close()
+		// Callbacks log with the Open context; none may run after Teardown.
+		internal.WaitClosed(s.closed)
 	}
 
 	return nil

@@ -30,6 +30,9 @@ import (
 type Destination struct {
 	sdk.UnimplementedDestination
 
+	// closed is closed by the connection's closed callback.
+	closed chan struct{}
+
 	nc     internal.NATSClient
 	config Config
 	writer *Writer
@@ -57,6 +60,8 @@ func (d *Destination) Open(ctx context.Context) error {
 		return fmt.Errorf("connect to NATS: %w", err)
 	}
 	d.nc = conn
+	d.closed = make(chan struct{})
+	conn.SetClosedHandler(internal.ClosedCallback(ctx, d.closed))
 
 	// Async handlers & callbacks
 	conn.SetErrorHandler(internal.ErrorHandlerCallback(ctx))
@@ -69,7 +74,6 @@ func (d *Destination) Open(ctx context.Context) error {
 			retryAttempts: d.config.RetryAttempts,
 		})
 	}))
-	conn.SetClosedHandler(internal.ClosedCallback(ctx))
 	conn.SetDiscoveredServersHandler(internal.DiscoveredServersCallback(ctx))
 
 	d.writer, err = NewWriter(writerParams{
@@ -120,6 +124,8 @@ func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int,
 func (d *Destination) Teardown(context.Context) error {
 	if d.nc != nil {
 		d.nc.Close()
+		// Callbacks log with the Open context; none may run after Teardown.
+		internal.WaitClosed(d.closed)
 	}
 
 	return nil
