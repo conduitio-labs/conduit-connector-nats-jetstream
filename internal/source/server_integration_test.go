@@ -18,7 +18,6 @@ package source
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"testing"
 	"time"
@@ -34,7 +33,7 @@ var containers = map[string]string{
 
 func docker(t *testing.T, args ...string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
 		t.Fatalf("docker %v: %v: %s", args, err, out)
@@ -91,15 +90,6 @@ func TestRead_HalfOpen(t *testing.T) {
 		}
 		expectPayloads(t, "after the pause", got, "a2")
 	})
-}
-
-// TestRead_LeaderStepdown needs a 3-node cluster (R3 stream, AllowDirect);
-// it runs when NATS_CLUSTER_URL points at one.
-func TestRead_LeaderStepdown(t *testing.T) {
-	if os.Getenv("NATS_CLUSTER_URL") == "" {
-		t.Skip("NATS_CLUSTER_URL not set: the R3 leader-stepdown case needs a 3-node cluster, not in the compose stack yet")
-	}
-	t.Skip("not implemented yet: see the PR's list of catalogue cases still to cover")
 }
 
 func TestRead_MirrorOriginRecreated(t *testing.T) {

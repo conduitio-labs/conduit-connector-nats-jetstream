@@ -53,3 +53,64 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+  # A server whose permissions the permission-revoke test changes at runtime:
+  # the live config is a copy in the container, replaced and reloaded.
+  natsrevoke:
+    image: nats:2.10.20-alpine3.20
+    entrypoint: ["sh", "-c", "cp /etc/nats/allow.conf /tmp/nats.conf && exec nats-server -c /tmp/nats.conf"]
+    volumes:
+      - ./nats-revoke-allow.conf:/etc/nats/allow.conf:ro
+      - ./nats-revoke-deny.conf:/etc/nats/deny.conf:ro
+    ports:
+      - "4226:4222"
+      - "8226:8222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz" ]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+  # 3-node JetStream cluster (profile "cluster"), for the R3 leader-stepdown
+  # test: docker compose --profile cluster up -d --wait
+  n1:
+    profiles: ["cluster"]
+    image: nats:2.10.20-alpine3.20
+    command: -c /etc/nats/cluster.conf --name n1 -p 4222 -m 8222
+    volumes:
+      - ./nats-cluster.conf:/etc/nats/cluster.conf:ro
+    ports:
+      - "4231:4222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz?js-enabled-only=true" ]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+  n2:
+    profiles: ["cluster"]
+    image: nats:2.10.20-alpine3.20
+    command: -c /etc/nats/cluster.conf --name n2 -p 4222 -m 8222
+    volumes:
+      - ./nats-cluster.conf:/etc/nats/cluster.conf:ro
+    ports:
+      - "4232:4222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz?js-enabled-only=true" ]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+  n3:
+    profiles: ["cluster"]
+    image: nats:2.10.20-alpine3.20
+    command: -c /etc/nats/cluster.conf --name n3 -p 4222 -m 8222
+    volumes:
+      - ./nats-cluster.conf:/etc/nats/cluster.conf:ro
+    ports:
+      - "4233:4222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz?js-enabled-only=true" ]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 30s

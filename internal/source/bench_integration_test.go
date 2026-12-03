@@ -1,0 +1,145 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build integration
+
+package source
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// benchConfig is the committed configuration of the verify-overhead
+// benchmark (docs/benchmarks/verify-overhead.md). Override with
+// NATS_BENCH_MESSAGES and NATS_BENCH_ROUNDS.
+var benchConfig = struct {
+	messages int // messages of the subject read per measurement
+	others   int // messages of another subject interleaved
+	rounds   int // measurements per variant, alternating
+	target   int // index in targets
+}{messages: 20000, others: 2000, rounds: 9, target: 0}
+
+// TestBench_VerifyOverhead measures, in-process against a real server, the
+// time to read the same stream with the source (verify on every fetch) and
+// with the bare ordered reader (no verify), alternating the two, and reports
+// the median and spread of each and the overhead. It runs only with
+// NATS_BENCH=1.
+func TestBench_VerifyOverhead(t *testing.T) {
+	if os.Getenv("NATS_BENCH") == "" {
+		t.Skip("set NATS_BENCH=1 to run the verify-overhead benchmark")
+	}
+	cfg := benchConfig
+	if n, err := strconv.Atoi(os.Getenv("NATS_BENCH_MESSAGES")); err == nil && n > 0 {
+		cfg.messages = n
+	}
+	if n, err := strconv.Atoi(os.Getenv("NATS_BENCH_ROUNDS")); err == nil && n > 0 {
+		cfg.rounds = n
+	}
+	tgt := targets[cfg.target]
+	e := newEnv(t, tgt, nil)
+	ctx := context.Background()
+	for i := range cfg.messages + cfg.others {
+		subj := e.subj
+		if i%(cfg.messages/cfg.others+1) == 0 && cfg.others > 0 {
+			subj = e.other
+		}
+		if _, err := e.js.PublishAsync(subj, []byte("payload-"+strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-e.js.PublishAsyncComplete():
+	case <-time.After(2 * time.Minute):
+		t.Fatal("publish did not complete")
+	}
+	total := 0
+	{
+		s, _ := e.js.Stream(ctx, e.stream)
+		st, _ := s.Info(ctx, jetstream.WithSubjectFilter(e.subj))
+		total = int(st.State.Msgs) //nolint:gosec // a test stream of at most 10^5 messages
+	}
+
+	withVerify := func() time.Duration {
+		src := e.mustOpen(nil, noAdv)
+		defer func() { _ = src.Teardown(ctx) }()
+		start := time.Now()
+		n := 0
+		for n < total {
+			_, err := src.Read(ctx)
+			if errors.Is(err, sdk.ErrBackoffRetry) {
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			n++
+		}
+
+		return time.Since(start)
+	}
+	withoutVerify := func() time.Duration {
+		s, err := e.js.Stream(ctx, e.stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := newOrderedReader(s, e.subj, 1)
+		defer r.close(ctx)
+		start := time.Now()
+		n := 0
+		for n < total {
+			msgs, err := r.fetch(ctx, fetchBatch, fetchWait)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n += len(msgs)
+		}
+
+		return time.Since(start)
+	}
+
+	var with, without []time.Duration
+	for round := range cfg.rounds {
+		if round%2 == 0 {
+			with = append(with, withVerify())
+			without = append(without, withoutVerify())
+		} else {
+			without = append(without, withoutVerify())
+			with = append(with, withVerify())
+		}
+	}
+	report := func(name string, d []time.Duration) time.Duration {
+		slices.Sort(d)
+		med := d[len(d)/2]
+		rate := float64(total) / med.Seconds()
+		t.Logf("%-14s median %8s  min %8s  max %8s  (%d records, %.0f records/s at the median)",
+			name, med.Round(time.Millisecond), d[0].Round(time.Millisecond), d[len(d)-1].Round(time.Millisecond),
+			total, rate)
+
+		return med
+	}
+	mw := report("with verify", with)
+	mo := report("without verify", without)
+	fmt.Printf("VERIFY_OVERHEAD target=%s records=%d rounds=%d overhead=%.1f%%\n",
+		tgt.name, total, cfg.rounds, 100*(float64(mw)/float64(mo)-1))
+}

@@ -60,6 +60,9 @@ type leaderAPI struct {
 }
 
 func (a *leaderAPI) Info(ctx context.Context, details bool) (*jetstream.StreamInfo, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+
 	return a.stream.Info(ctx, jetstream.WithDeletedDetails(details))
 }
 
@@ -150,10 +153,9 @@ func classify(err error) error {
 // apiTimeout bounds a single JetStream API request.
 const apiTimeout = 10 * time.Second
 
+// withDeadline bounds a request by apiTimeout, or by the caller's deadline
+// if that is earlier. A request the server never answers (for example one
+// its permissions refuse) then fails instead of hanging.
 func withDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
-	if _, ok := ctx.Deadline(); ok {
-		return context.WithCancel(ctx)
-	}
-
 	return context.WithTimeout(ctx, apiTimeout)
 }

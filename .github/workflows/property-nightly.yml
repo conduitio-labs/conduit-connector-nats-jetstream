@@ -1,0 +1,35 @@
+name: property-nightly
+
+# The source's property test (TestProperty_NoSkipOrderedFailClosed) at a
+# larger size than the PR run: 200 generated histories per server and
+# storage target instead of 6. A red run is a bug to fix, not a merge block.
+on:
+  schedule:
+    - cron: '20 4 * * *'
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: 'histories per target'
+        default: '200'
+
+permissions:
+  contents: read
+
+jobs:
+  property:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Property test
+        env:
+          NATS_PROPERTY_ITERATIONS: ${{ github.event.inputs.iterations || '200' }}
+        run: |
+          docker compose -f test/docker-compose.yml up -d --wait nats nats29
+          go test -v -race -timeout 110m --tags=integration -run '^TestProperty_' ./internal/source/
