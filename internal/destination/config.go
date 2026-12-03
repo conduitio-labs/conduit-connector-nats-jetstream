@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:generate paramgen -output=paramgen.go Config
-
 package destination
 
 import (
@@ -22,7 +20,6 @@ import (
 	"time"
 
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/config"
-	commonscfg "github.com/conduitio/conduit-commons/config"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
@@ -30,6 +27,7 @@ var errNegativeRetryWait = errors.New("RetryWait can't be a negative value")
 
 // Config holds destination specific configurable values.
 type Config struct {
+	sdk.DefaultDestinationMiddleware
 	config.Config
 
 	// RetryWait is the retry wait time after a failure to send a message.
@@ -38,28 +36,18 @@ type Config struct {
 	RetryAttempts int `json:"retryAttempts" validate:"greater-than=0" default:"3"`
 }
 
-func ParseConfig(ctx context.Context, cfg commonscfg.Config, parameters commonscfg.Parameters) (Config, error) {
-	parsedCfg := Config{
-		Config: config.Config{
-			ConnectionName: sdk.ConnectorIDFromContext(ctx),
-		},
+// Validate is called by the SDK after the configuration is decoded. It
+// defaults the connection name to the connector ID and validates the result.
+func (c *Config) Validate(ctx context.Context) error {
+	if c.ConnectionName == "" {
+		c.ConnectionName = sdk.ConnectorIDFromContext(ctx)
 	}
 
-	err := sdk.Util.ParseConfig(ctx, cfg, &parsedCfg, parameters)
-	if err != nil {
-		return Config{}, err
-	}
-
-	err = parsedCfg.Validate()
-	if err != nil {
-		return Config{}, err
-	}
-
-	return parsedCfg, nil
-}
-
-func (c *Config) Validate() error {
 	var errs []error
+
+	if err := c.DefaultDestinationMiddleware.Validate(ctx); err != nil {
+		errs = append(errs, err)
+	}
 
 	if err := c.Config.Validate(); err != nil {
 		errs = append(errs, err)

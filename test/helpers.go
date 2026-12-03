@@ -15,8 +15,14 @@
 package test
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 
+	commonscfg "github.com/conduitio/conduit-commons/config"
+	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/nats-io/nats.go"
 )
 
@@ -53,4 +59,48 @@ func CreateTestStream(conn *nats.Conn, streamName string, subjects []string) err
 	}
 
 	return nil
+}
+
+// Specification parses the connector.yaml at the module root, so tests in
+// internal packages parse configurations with the same parameters, defaults
+// and validations that Conduit uses, without importing the root package.
+func Specification() (sdk.Specification, error) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return sdk.Specification{}, fmt.Errorf("locate test helpers")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(file), "..", "connector.yaml"))
+	if err != nil {
+		return sdk.Specification{}, fmt.Errorf("read connector.yaml: %w", err)
+	}
+
+	spec, err := sdk.ParseYAMLSpecification(context.Background(), string(raw), "")
+	if err != nil {
+		return sdk.Specification{}, fmt.Errorf("parse connector.yaml: %w", err)
+	}
+
+	return spec, nil
+}
+
+// ConfigureSource parses cfg into the source's configuration the way the SDK
+// does when Conduit calls Configure.
+func ConfigureSource(ctx context.Context, src sdk.Source, cfg commonscfg.Config) error {
+	spec, err := Specification()
+	if err != nil {
+		return err
+	}
+
+	return sdk.Util.ParseConfig(ctx, cfg, src.Config(), spec.SourceParams)
+}
+
+// ConfigureDestination parses cfg into the destination's configuration the
+// way the SDK does when Conduit calls Configure.
+func ConfigureDestination(ctx context.Context, dst sdk.Destination, cfg commonscfg.Config) error {
+	spec, err := Specification()
+	if err != nil {
+		return err
+	}
+
+	return sdk.Util.ParseConfig(ctx, cfg, dst.Config(), spec.DestinationParams)
 }

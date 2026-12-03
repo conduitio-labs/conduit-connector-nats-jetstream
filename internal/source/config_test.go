@@ -20,9 +20,21 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/conduitio-labs/conduit-connector-nats-jetstream/test"
 	commonscfg "github.com/conduitio/conduit-commons/config"
 	"github.com/matryer/is"
 )
+
+// parseConfig parses rawCfg the way the SDK does when Conduit configures the
+// source, and returns the resulting configuration.
+func parseConfig(ctx context.Context, rawCfg commonscfg.Config) (Config, error) {
+	src := &Source{}
+	if err := test.ConfigureSource(ctx, src, rawCfg); err != nil {
+		return Config{}, err
+	}
+
+	return src.config, nil
+}
 
 func TestParse_Durable_Default(t *testing.T) {
 	is := is.New(t)
@@ -33,7 +45,7 @@ func TestParse_Durable_Default(t *testing.T) {
 		"stream":  "test-stream",
 	}
 
-	parsed, err := ParseConfig(ctx, rawCfg, NewSource().Parameters())
+	parsed, err := parseConfig(ctx, rawCfg)
 	is.NoErr(err)
 	is.True(parsed.Durable != "")
 }
@@ -48,7 +60,7 @@ func TestParse_Durable_Custom(t *testing.T) {
 		"durable": "foobar",
 	}
 
-	parsed, err := ParseConfig(ctx, rawCfg, NewSource().Parameters())
+	parsed, err := parseConfig(ctx, rawCfg)
 	is.NoErr(err)
 	is.Equal(rawCfg["durable"], parsed.Durable)
 }
@@ -62,7 +74,7 @@ func TestParse_DeliverSubject_Default(t *testing.T) {
 		"stream":  "test-stream",
 	}
 
-	parsed, err := ParseConfig(ctx, rawCfg, NewSource().Parameters())
+	parsed, err := parseConfig(ctx, rawCfg)
 	is.NoErr(err)
 	is.True(parsed.DeliverSubject != "")
 }
@@ -77,7 +89,7 @@ func TestParse_DeliverSubject_Custom(t *testing.T) {
 		"deliverSubject": "foobar",
 	}
 
-	parsed, err := ParseConfig(ctx, rawCfg, NewSource().Parameters())
+	parsed, err := parseConfig(ctx, rawCfg)
 	is.NoErr(err)
 	is.Equal(rawCfg["deliverSubject"], parsed.DeliverSubject)
 }
@@ -120,7 +132,7 @@ func TestParse_AckPolicy(t *testing.T) {
 				"ackPolicy": tc.input,
 			}
 
-			parsed, err := ParseConfig(ctx, rawCfg, NewSource().Parameters())
+			parsed, err := parseConfig(ctx, rawCfg)
 			is.NoErr(err)
 			is.Equal(tc.want, parsed.NATSAckPolicy())
 		})
@@ -160,7 +172,7 @@ func TestParse_DeliverPolicy(t *testing.T) {
 				"deliverPolicy": tc.input,
 			}
 
-			parsed, err := ParseConfig(ctx, rawCfg, NewSource().Parameters())
+			parsed, err := parseConfig(ctx, rawCfg)
 			is.NoErr(err)
 			is.Equal(tc.want, parsed.NATSDeliverPolicy())
 		})

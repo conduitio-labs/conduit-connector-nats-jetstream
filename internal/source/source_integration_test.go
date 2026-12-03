@@ -132,10 +132,10 @@ func TestSource_Read_JetStream_backoffRetry(t *testing.T) {
 
 func createTestJetStream(stream, subject string) (sdk.Source, error) {
 	source := NewSource()
-	err := source.Configure(context.Background(), map[string]string{
-		ConfigUrls:    test.TestURL,
-		ConfigSubject: subject,
-		ConfigStream:  stream,
+	err := test.ConfigureSource(context.Background(), source, map[string]string{
+		"urls":    test.TestURL,
+		"subject": subject,
+		"stream":  stream,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("configure source: %v", err)

@@ -39,7 +39,7 @@ func TestDestination_Open_Success(t *testing.T) {
 
 	destination := NewDestination()
 
-	err = destination.Configure(context.Background(), map[string]string{
+	err = test.ConfigureDestination(context.Background(), destination, map[string]string{
 		"urls":    test.TestURL,
 		"subject": "foo_destination_success",
 	})
@@ -66,7 +66,7 @@ func TestDestination_Open_Fail(t *testing.T) {
 
 	destination := NewDestination()
 
-	err = destination.Configure(context.Background(), map[string]string{
+	err = test.ConfigureDestination(context.Background(), destination, map[string]string{
 		"urls":    "nats://localhost:6666",
 		"subject": "foo_destination_fail",
 	})
@@ -90,7 +90,7 @@ func TestIntegrationDestination_Write(t *testing.T) {
 
 	destination := NewDestination()
 
-	err = destination.Configure(ctx, map[string]string{
+	err = test.ConfigureDestination(ctx, destination, map[string]string{
 		"urls":    test.TestURL,
 		"subject": "foo_destination_write_jetstream",
 	})

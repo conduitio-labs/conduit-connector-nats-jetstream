@@ -19,7 +19,6 @@ import (
 	"fmt"
 
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/internal"
-	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/nats-io/nats.go"
@@ -36,24 +35,12 @@ type Source struct {
 
 // NewSource creates new instance of the Source.
 func NewSource() sdk.Source {
-	return sdk.SourceWithMiddleware(&Source{}, sdk.DefaultSourceMiddleware()...)
+	return sdk.SourceWithMiddleware(&Source{})
 }
 
-// Parameters is a map of named Parameters that describe how to configure the Source.
-func (s *Source) Parameters() config.Parameters {
-	return Config{}.Parameters()
-}
-
-// Configure parses and initializes the config.
-func (s *Source) Configure(ctx context.Context, cfg config.Config) error {
-	parsedCfg, err := ParseConfig(ctx, cfg, NewSource().Parameters())
-	if err != nil {
-		return err
-	}
-
-	s.config = parsedCfg
-
-	return nil
+// Config returns the source configuration the SDK decodes into.
+func (s *Source) Config() sdk.SourceConfig {
+	return &s.config
 }
 
 // Open opens a connection to NATS and initializes iterators.
