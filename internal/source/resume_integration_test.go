@@ -139,6 +139,9 @@ func readN(t *testing.T, src *Source, n int) []opencdc.Record {
 	for len(recs) < n {
 		rec, err := src.Read(ctx)
 		if errors.Is(err, sdk.ErrBackoffRetry) {
+			if ctx.Err() != nil {
+				t.Fatalf("read record %d of %d: %v", len(recs)+1, n, ctx.Err())
+			}
 			time.Sleep(10 * time.Millisecond)
 
 			continue

@@ -101,7 +101,11 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 // Read fetches a record from an iterator.
 // If there's no record will return sdk.ErrBackoffRetry.
 func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
-	if !s.iterator.HasNext(ctx) {
+	hasNext, err := s.iterator.HasNext(ctx)
+	if err != nil {
+		return opencdc.Record{}, err
+	}
+	if !hasNext {
 		return opencdc.Record{}, sdk.ErrBackoffRetry
 	}
 
@@ -136,33 +140,73 @@ func (s *Source) Teardown(context.Context) error {
 	return nil
 }
 
-// LifecycleOnDeleted deletes the durable consumer the source kept across
-// stops, so the stream stops holding messages for a pipeline that no longer
-// exists. Conduit calls it when the connector is deleted, without Configure
-// or Open, so it parses the configuration itself. A consumer or stream that
-// is already gone is not an error.
+// LifecycleOnDeleted deletes the consumers the source kept across stops, so
+// the stream stops holding messages for a pipeline that no longer exists.
+// Conduit calls it when the connector is deleted, without Configure or Open,
+// so it parses the configuration itself. A consumer or stream that is already
+// gone is not an error.
 func (s *Source) LifecycleOnDeleted(ctx context.Context, cfg commonscfg.Config) error {
-	var c Config
-	if err := cfg.Sanitize().DecodeInto(&c); err != nil {
-		return fmt.Errorf("decode configuration: %w", err)
-	}
+	return deleteOwnConsumers(ctx, cfg)
+}
 
-	durable := c.Durable
-	if durable == "" {
-		durable = defaultDurable(sdk.ConnectorIDFromContext(ctx))
+// LifecycleOnUpdated deletes the consumers kept for the previous
+// configuration when the change moves the source to another stream or
+// durable name; they would otherwise hold the old stream's messages forever.
+func (s *Source) LifecycleOnUpdated(ctx context.Context, before, after commonscfg.Config) error {
+	b, err := consumerTarget(ctx, before)
+	if err != nil {
+		return err
 	}
-	if durable == "" || c.Stream == "" {
-		// A generated name: that consumer was deleted when its run stopped.
+	a, err := consumerTarget(ctx, after)
+	if err != nil {
+		return err
+	}
+	if b.stream == a.stream && b.base == a.base && b.url == a.url {
 		return nil
 	}
 
-	opts, err := internal.GetConnectionOptions(c.Config)
+	return deleteOwnConsumers(ctx, before)
+}
+
+// target is where a configuration keeps its consumers.
+type target struct {
+	cfg    Config
+	stream string
+	base   string
+	url    string
+}
+
+func consumerTarget(ctx context.Context, cfg commonscfg.Config) (target, error) {
+	var c Config
+	if err := cfg.Sanitize().DecodeInto(&c); err != nil {
+		return target{}, fmt.Errorf("decode configuration: %w", err)
+	}
+	base := c.Durable
+	if base == "" {
+		base = defaultDurable(sdk.ConnectorIDFromContext(ctx))
+	}
+
+	return target{cfg: c, stream: c.Stream, base: base, url: c.ToURL()}, nil
+}
+
+func deleteOwnConsumers(ctx context.Context, cfg commonscfg.Config) error {
+	t, err := consumerTarget(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if t.base == "" || t.stream == "" {
+		// A generated name: those consumers were deleted when their run
+		// stopped.
+		return nil
+	}
+
+	opts, err := internal.GetConnectionOptions(t.cfg.Config)
 	if err != nil {
 		return fmt.Errorf("get connection options: %w", err)
 	}
-	conn, err := nats.Connect(c.ToURL(), opts...)
+	conn, err := nats.Connect(t.url, opts...)
 	if err != nil {
-		return fmt.Errorf("connect to NATS to delete consumer %q: %w", durable, err)
+		return fmt.Errorf("connect to NATS to delete the consumers of %q: %w", t.base, err)
 	}
 	defer conn.Close()
 
@@ -174,13 +218,28 @@ func (s *Source) LifecycleOnDeleted(ctx context.Context, cfg commonscfg.Config) 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	err = js.DeleteConsumer(c.Stream, durable, nats.Context(ctx))
-	switch {
-	case err == nil:
-		sdk.Logger(ctx).Info().Str("stream", c.Stream).Str("consumer", durable).Msg("deleted durable consumer")
-	case errors.Is(err, nats.ErrConsumerNotFound), errors.Is(err, nats.ErrStreamNotFound):
-	default:
-		return fmt.Errorf("delete consumer %q of stream %q: %w", durable, c.Stream, err)
+	if _, err := js.StreamInfo(t.stream, nats.Context(ctx)); errors.Is(err, nats.ErrStreamNotFound) {
+		return nil
+	}
+	own, err := ownConsumers(ctx, js, t.stream, t.base)
+	if err != nil {
+		var coded *CodedError
+		if errors.As(err, &coded) && coded.Code == CodeConsumerForeign {
+			// Not ours to delete; deleting the connector must not fail on it.
+			sdk.Logger(ctx).Warn().Err(err).Msg("leaving a consumer this connector did not create")
+			own, err = nil, nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, ci := range own {
+		err := js.DeleteConsumer(t.stream, ci.Name, nats.Context(ctx))
+		if err != nil && !errors.Is(err, nats.ErrConsumerNotFound) {
+			return fmt.Errorf("delete consumer %q of stream %q: %w", ci.Name, t.stream, err)
+		}
+		sdk.Logger(ctx).Info().Str("stream", t.stream).Str("consumer", ci.Name).Msg("deleted consumer")
 	}
 
 	return nil
