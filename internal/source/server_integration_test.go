@@ -20,6 +20,7 @@ import (
 	"context"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -109,21 +110,39 @@ func TestRead_HalfOpen(t *testing.T) {
 // refuses such streams (verified on 2.9.25 and 2.10.20 in the review of #218).
 func TestOpen_MirrorRefused(t *testing.T) {
 	forEachTarget(t, nil, func(t *testing.T, e *env) {
-		for _, kind := range []string{"mirror", "sources"} {
-			name := e.stream + kind
+		// own is a subject prefix the copy stores itself; "" means none.
+		cases := []struct {
+			name, own string
+			mirror    bool
+		}{
+			{name: "mirror", mirror: true},
+			{name: "sources without own subjects"},
+			// The guard is the only check that refuses this one: the copy
+			// stores the configured subject itself, so subject_not_bound does
+			// not apply.
+			{name: "sources with own subjects covering the subject", own: "y" + e.prefix},
+		}
+		for i, c := range cases {
+			name := e.stream + "C" + strconv.Itoa(i)
 			cfg := jetstream.StreamConfig{Name: name, Storage: e.tgt.storage}
-			if kind == "mirror" {
+			subject := e.subj
+			if c.mirror {
 				cfg.Mirror = &jetstream.StreamSource{Name: e.stream}
 			} else {
 				cfg.Sources = []*jetstream.StreamSource{{Name: e.stream}}
-				cfg.Subjects = []string{"copy." + e.prefix + ".>"}
+			}
+			if c.own != "" {
+				cfg.Subjects = []string{c.own + ".>"}
+				subject = c.own + ".a"
 			}
 			if _, err := e.js.CreateStream(e.ctx(), cfg); err != nil {
-				t.Fatalf("create %s: %v", kind, err)
+				t.Fatalf("%s: create: %v", c.name, err)
 			}
 			t.Cleanup(func() { _ = e.js.DeleteStream(context.Background(), name) })
-			_, err := e.open(nil, srcOpts{noAdvisories: true, cfg: map[string]string{"stream": name}})
-			expectCode(t, err, CodeMirrorUnsupported)
+			_, err := e.open(nil, srcOpts{noAdvisories: true, cfg: map[string]string{"stream": name, "subject": subject}})
+			if codeOf(err) != CodeMirrorUnsupported {
+				t.Errorf("%s: got %v, want %s", c.name, err, CodeMirrorUnsupported)
+			}
 		}
 	})
 }

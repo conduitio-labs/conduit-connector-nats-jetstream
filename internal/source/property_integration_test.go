@@ -89,12 +89,25 @@ func TestProperty_NoSkipOrderedFailClosed(t *testing.T) {
 	for _, tgt := range targets {
 		t.Run(tgt.name, func(t *testing.T) {
 			t.Parallel()
+			var ends, restarts int
 			for i := range iterations {
 				s := seed + int64(i)
+				// Every third history is calm: nothing removes or replaces a
+				// message, so it must run to the end without a stop, through
+				// restarts and the end sentinel.
+				calm := i%3 == 0
 				t.Run(strconv.Itoa(i), func(t *testing.T) {
-					t.Logf("seed %d", s)
-					runHistory(t, tgt, rand.New(rand.NewSource(s))) //nolint:gosec // test generator
+					t.Logf("seed %d calm=%v", s, calm)
+					h := runHistory(t, tgt, rand.New(rand.NewSource(s)), calm) //nolint:gosec // test generator
+					ends += h.endSentinels
+					restarts += h.restartSentinels
 				})
+			}
+			t.Logf("sentinels reached: %d at the end of a history, %d after a restart", ends, restarts)
+			// Fails if the no-stop path stops being exercised, so the
+			// coverage cannot fall to zero silently.
+			if ends < 1 {
+				t.Errorf("no history reached its end sentinel (%d histories)", iterations)
 			}
 		})
 	}
@@ -119,17 +132,30 @@ type history struct {
 	snap     *streamSnapshot
 	snapLast uint64
 	snapPub  map[uint64]string
+
+	// calm histories remove and replace nothing, so any stop is a false stop.
+	calm             bool
+	endSentinels     int
+	restartSentinels int
 }
 
-func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
-	// Small enough that age-out happens in some histories, large enough that
-	// most run to the end.
+func runHistory(t *testing.T, tgt target, rng *rand.Rand, calm bool) *history {
+	// Small enough that age-out happens in some histories. Calm histories
+	// have no limit, so nothing unread ages out.
 	maxMsgs := int64(15 + rng.Intn(60))
+	if calm {
+		maxMsgs = -1
+	}
 	e := newEnv(t, tgt, func(c *jetstream.StreamConfig) { c.MaxMsgs = maxMsgs })
-	h := &history{t: t, e: e, rng: rng, published: map[uint64]string{}, stops: map[string]int{}}
+	h := &history{t: t, e: e, rng: rng, published: map[uint64]string{}, stops: map[string]int{}, calm: calm}
 	h.cfg = e.info().Config
 	if !h.open() {
-		return
+		return h
+	}
+	if calm {
+		h.runCalm()
+
+		return h
 	}
 	// Random structural operations are rare (most histories stop before
 	// one), so every history also gets one forced, early: a purge, a full
@@ -146,11 +172,58 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 	if forcedOp == opRestore {
 		h.structural(opSnapshot)
 	}
+	h.runSteps(forcedStep, forcedOp)
+
+	return h
+}
+
+// runCalm publishes, reads and restarts only (the injector only publishes),
+// then requires the end sentinel.
+func (h *history) runCalm() {
+	h.t.Helper()
+	for range 40 {
+		switch op := h.rng.Intn(10); {
+		case op < 4:
+			h.publish(h.e.subj)
+		case op < 6:
+			h.publish(h.e.other)
+		case op < 9:
+			if !h.read() {
+				return
+			}
+		default:
+			if !h.restart() {
+				return
+			}
+		}
+	}
+	h.ack()
+	_ = h.src.Teardown(context.Background())
+	if h.open() && h.sentinel() {
+		h.endSentinels++
+		h.t.Log("history completed without a stop")
+	}
+}
+
+func (h *history) restart() bool {
+	h.ack()
+	_ = h.src.Teardown(context.Background())
+	if !h.open() || !h.sentinel() {
+		return false
+	}
+	h.restartSentinels++
+
+	return true
+}
+
+func (h *history) runSteps(forcedStep, forcedOp int) {
+	h.t.Helper()
+	e, rng := h.e, h.rng
 	for step := 0; step < 40; step++ {
 		if step == forcedStep {
 			h.structural(forcedOp)
 		}
-		switch op := rng.Intn(10); {
+		switch op := rng.Intn(11); {
 		case op < 3:
 			h.publish(e.subj)
 		case op < 5:
@@ -166,9 +239,7 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 				return
 			}
 		case op < 10:
-			h.ack()
-			_ = h.src.Teardown(context.Background())
-			if !h.open() || !h.sentinel() {
+			if !h.restart() {
 				return
 			}
 		default:
@@ -182,7 +253,8 @@ func runHistory(t *testing.T, tgt target, rng *rand.Rand) {
 	h.ack()
 	_ = h.src.Teardown(context.Background())
 	if h.open() && h.sentinel() {
-		t.Log("history completed without a stop")
+		h.endSentinels++
+		h.t.Log("history completed without a stop")
 	}
 }
 
@@ -296,7 +368,11 @@ func (h *history) injector() func(string) {
 		if h.rng.Intn(4) != 0 {
 			return
 		}
-		switch h.rng.Intn(6) {
+		op := h.rng.Intn(6)
+		if h.calm && op == 5 {
+			op = 0 // calm: no deletes
+		}
+		switch op {
 		case 0:
 			h.publish(h.e.subj)
 		case 1, 2, 3, 4:
@@ -395,6 +471,9 @@ func (h *history) ack() {
 func (h *history) stop(err error) {
 	h.t.Helper()
 	code := codeOf(err)
+	if h.calm {
+		h.t.Fatalf("false stop: a calm history (nothing removed or replaced) stopped with %v", err)
+	}
 	if code == "" {
 		h.t.Fatalf("fail closed: the source stopped with an uncoded error: %v", err)
 	}

@@ -166,9 +166,67 @@ func TestOpen_AcceptFrontier(t *testing.T) {
 		})
 	})
 
+	// The waiver lives only in the running source. A restart while it is
+	// active, after the state changed, must stop again with a new token that
+	// names the new removal; without the token it must stop as truncated.
 	t.Run("restart while the waiver is active needs a new token", func(t *testing.T) {
 		forEachTarget(t, nil, func(t *testing.T, e *env) {
 			recs := readSome(t, e, 1)
+			s2 := e.pub(e.subj, "a2")
+			e.pub(e.subj, "a3")
+			e.pub(e.subj, "a4")
+			s5 := e.pub(e.subj, "a5")
+			e.pub(e.other, "b") // so a5 is not the tail (2.9 memory hides a deleted tail)
+			e.deleteMsg(s2)
+			_, err := e.open(lastPos(recs), noAdv)
+			tok := tokenOf(t, err)
+			src := e.mustOpen(lastPos(recs), srcOpts{noAdvisories: true, cfg: map[string]string{"acceptFrontier": tok}})
+			// a3 carries its own frontier (3); a4 and a5 are not delivered.
+			got := readN(t, src, 1)
+			expectPayloads(t, "after acceptance", got, "a3")
+			_ = src.Teardown(context.Background())
+			e.deleteMsg(s5) // undelivered, not in the accepted set
+
+			// Without a token: the previous run's waiver must not carry over.
+			_, err = e.open(lastPos(got), noAdv)
+			expectCode(t, err, CodeStreamTruncated)
+
+			// With the old token: it does not match, and the new token names
+			// exactly the new removal.
+			_, err = e.open(lastPos(got), srcOpts{noAdvisories: true, cfg: map[string]string{"acceptFrontier": tok}})
+			expectCode(t, err, CodeAcceptFrontierMismatched)
+			expectMissing(t, tokenOf(t, err), s5)
+		})
+	})
+
+	// Design doc, "A later removal is never waived": the operator accepts M,
+	// m is delivered but the process crashes before Conduit stores it, and m
+	// is removed (here by a delete; age-out is the same removal). At restart
+	// the missing set is M plus m, so the old token does not match and the new
+	// one names m.
+	t.Run("m delivered, not stored, then removed: restart names it", func(t *testing.T) {
+		forEachTarget(t, nil, func(t *testing.T, e *env) {
+			recs := readSome(t, e, 1)
+			s2 := e.pub(e.subj, "a2")
+			m := e.pub(e.subj, "m")
+			e.pub(e.subj, "a4")
+			e.deleteMsg(s2)
+			_, err := e.open(lastPos(recs), noAdv)
+			tok := tokenOf(t, err)
+			src := e.mustOpen(lastPos(recs), srcOpts{noAdvisories: true, cfg: map[string]string{"acceptFrontier": tok}})
+			expectPayloads(t, "after acceptance", readN(t, src, 1), "m")
+			_ = src.Teardown(context.Background()) // crash: m's position never stored
+			e.deleteMsg(m)
+			_, err = e.open(lastPos(recs), srcOpts{noAdvisories: true, cfg: map[string]string{"acceptFrontier": tok}})
+			expectCode(t, err, CodeAcceptFrontierMismatched)
+			expectMissing(t, tokenOf(t, err), s2, m)
+		})
+	})
+
+	t.Run("restore after acceptance is recreated", func(t *testing.T) {
+		forEachTarget(t, nil, func(t *testing.T, e *env) {
+			recs := readSome(t, e, 1)
+			snap := e.backup() // skips on memory storage
 			s2 := e.pub(e.subj, "a2")
 			e.pub(e.subj, "a3")
 			e.pub(e.subj, "a4")
@@ -176,16 +234,28 @@ func TestOpen_AcceptFrontier(t *testing.T) {
 			_, err := e.open(lastPos(recs), noAdv)
 			tok := tokenOf(t, err)
 			src := e.mustOpen(lastPos(recs), srcOpts{noAdvisories: true, cfg: map[string]string{"acceptFrontier": tok}})
-			got := readN(t, src, 1) // a3
-			_ = src.Teardown(context.Background())
-			// Restart from a3's position with the same token: the missing set
-			// above the new F differs, so the old token does not apply. a3's
-			// frontier is at or past the gap, so the restart may also simply
-			// pass; it must never waive anything new.
-			_, err = e.open(lastPos(got), srcOpts{noAdvisories: true, cfg: map[string]string{"acceptFrontier": tok}})
-			if err != nil {
-				expectCode(t, err, CodeAcceptFrontierMismatched)
+			expectPayloads(t, "after acceptance", readN(t, src, 1), "a3")
+			e.restore(snap) // back to a1 only, under the running source
+			got, err := read(t, src, 2*time.Second)
+			if len(got) > 0 {
+				t.Fatalf("returned %v after the restore", payloads(got))
+			}
+			expectCode(t, err, CodeStreamRecreated)
+			if c := asCoded(err); c != nil && c.Token != "" {
+				t.Fatalf("token offered for recreated: %s", c.Token)
 			}
 		})
 	})
+}
+
+// expectMissing checks that tok's missing set is exactly seqs.
+func expectMissing(t *testing.T, tok string, seqs ...uint64) {
+	t.Helper()
+	parsed, err := parseAcceptToken(tok)
+	if err != nil {
+		t.Fatalf("parse token %q: %v", tok, err)
+	}
+	if want := newSeqSet(seqs).tokenForm(); parsed.missing != want {
+		t.Fatalf("token %q: missing %q, want %q", tok, parsed.missing, want)
+	}
 }

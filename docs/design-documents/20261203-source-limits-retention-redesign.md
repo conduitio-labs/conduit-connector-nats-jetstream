@@ -819,7 +819,9 @@ reached by none of the 24 CI histories, which all stopped first). Added properti
 of each history must be returned (or the source must stop), which catches a skipped tail; and after a recreate, or a
 restore to a snapshot older than a record the run returned, the source must stop before returning another record.
 Messages a restore destroys before the source returned them are the accepted restore residual and are dropped
-from the oracle.
+from the oracle. Every third history is calm: publishes, reads and restarts only, no limit on messages, and an injector that
+only publishes. A calm history must run to the end with no stop, and the test fails when no history on a target
+reaches its end sentinel, so the no-stop path cannot drop out of coverage unnoticed.
 
 ### Memory-storage server restart
 
