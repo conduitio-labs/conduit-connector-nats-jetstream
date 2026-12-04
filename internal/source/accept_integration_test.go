@@ -174,9 +174,8 @@ func TestOpen_AcceptFrontier(t *testing.T) {
 			recs := readSome(t, e, 1)
 			s2 := e.pub(e.subj, "a2")
 			e.pub(e.subj, "a3")
-			e.pub(e.subj, "a4")
-			s5 := e.pub(e.subj, "a5")
-			e.pub(e.other, "b") // so a5 is not the tail (2.9 memory hides a deleted tail)
+			s4 := e.pub(e.subj, "a4")
+			e.pub(e.subj, "a5")
 			e.deleteMsg(s2)
 			_, err := e.open(lastPos(recs), noAdv)
 			tok := tokenOf(t, err)
@@ -185,7 +184,9 @@ func TestOpen_AcceptFrontier(t *testing.T) {
 			got := readN(t, src, 1)
 			expectPayloads(t, "after acceptance", got, "a3")
 			_ = src.Teardown(context.Background())
-			e.deleteMsg(s5) // undelivered, not in the accepted set
+			// a4: undelivered, not in the accepted set, and the next message
+			// of the subject after a3, so Open's coverage check reaches it.
+			e.deleteMsg(s4)
 
 			// Without a token: the previous run's waiver must not carry over.
 			_, err = e.open(lastPos(got), noAdv)
@@ -195,7 +196,7 @@ func TestOpen_AcceptFrontier(t *testing.T) {
 			// exactly the new removal.
 			_, err = e.open(lastPos(got), srcOpts{noAdvisories: true, cfg: map[string]string{"acceptFrontier": tok}})
 			expectCode(t, err, CodeAcceptFrontierMismatched)
-			expectMissing(t, tokenOf(t, err), s5)
+			expectMissing(t, tokenOf(t, err), s4)
 		})
 	})
 
@@ -236,9 +237,13 @@ func TestOpen_AcceptFrontier(t *testing.T) {
 			src := e.mustOpen(lastPos(recs), srcOpts{noAdvisories: true, cfg: map[string]string{"acceptFrontier": tok}})
 			expectPayloads(t, "after acceptance", readN(t, src, 1), "a3")
 			e.restore(snap) // back to a1 only, under the running source
+			// a4 was fetched and verified with a3, before the restore, and may
+			// still come from the source's buffer. Nothing else may.
 			got, err := read(t, src, 2*time.Second)
-			if len(got) > 0 {
-				t.Fatalf("returned %v after the restore", payloads(got))
+			for _, p := range payloads(got) {
+				if p != "a4" {
+					t.Fatalf("returned %v after the restore", payloads(got))
+				}
 			}
 			expectCode(t, err, CodeStreamRecreated)
 			if c := asCoded(err); c != nil && c.Token != "" {
