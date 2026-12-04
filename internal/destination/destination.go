@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 
 	"github.com/conduitio-labs/conduit-connector-nats-jetstream/internal"
@@ -38,23 +37,12 @@ type Destination struct {
 
 // NewDestination creates new instance of the Destination.
 func NewDestination() sdk.Destination {
-	return sdk.DestinationWithMiddleware(&Destination{}, sdk.DefaultDestinationMiddleware()...)
+	return sdk.DestinationWithMiddleware(&Destination{})
 }
 
-func (d *Destination) Parameters() config.Parameters {
-	return Config{}.Parameters()
-}
-
-// Configure parses and initializes the config.
-func (d *Destination) Configure(ctx context.Context, cfg config.Config) error {
-	parsedCfg, err := ParseConfig(ctx, cfg, NewDestination().Parameters())
-	if err != nil {
-		return err
-	}
-
-	d.config = parsedCfg
-
-	return nil
+// Config returns the destination configuration the SDK decodes into.
+func (d *Destination) Config() sdk.DestinationConfig {
+	return &d.config
 }
 
 // Open makes sure everything is prepared to receive records.

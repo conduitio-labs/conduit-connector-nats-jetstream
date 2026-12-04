@@ -1,0 +1,352 @@
+version: "1.0"
+specification:
+  name: nats
+  summary: A NATS JetStream source and destination plugin for Conduit, written in Go.
+  description: The NATS JetStream connector is one of Conduit plugins. It provides both, a source and a destination NATS JetStream connector.
+  version: (devel)
+  author: Meroxa, Inc.
+  source:
+    parameters:
+      - name: stream
+        description: Stream is the name of the stream to read. It must use limits retention.
+        type: string
+        default: ""
+        validations:
+          - type: required
+            value: ""
+      - name: subject
+        description: Subject is the subject name.
+        type: string
+        default: ""
+        validations:
+          - type: required
+            value: ""
+      - name: urls
+        description: URLs defines connection URLs.
+        type: string
+        default: ""
+        validations:
+          - type: required
+            value: ""
+      - name: acceptFrontier
+        description: |-
+          AcceptFrontier is the one-shot acceptance token printed by a
+          nats.position.unverifiable or nats.stream.truncated error. It waives
+          exactly the missing sequences that error listed, on the same stream,
+          and nothing else. Remove it once the pipeline has read past it.
+        type: string
+        default: ""
+        validations: []
+      - name: ackPolicy
+        description: |-
+          AckPolicy is deprecated. Only "explicit", the old default, is accepted:
+          the source keeps no consumer and acks nothing on the server.
+        type: string
+        default: explicit
+        validations: []
+      - name: bufferSize
+        description: BufferSize is deprecated and ignored.
+        type: int
+        default: ""
+        validations: []
+      - name: connectionName
+        description: |-
+          ConnectionName is the name of the connection that the connector establishes.
+          Setting the connection is useful when monitoring the connector.
+          The default value is the connector ID.
+          See https://docs.nats.io/using-nats/developer/connecting/name.
+        type: string
+        default: ""
+        validations: []
+      - name: credentialsFilePath
+        description: |-
+          CredentialsFilePath is the path to a credentials file.
+          See https://docs.nats.io/using-nats/developer/connecting/creds.
+        type: string
+        default: ""
+        validations: []
+      - name: deliverPolicy
+        description: |-
+          DeliverPolicy is where a new pipeline (one without a position) starts:
+          "all" reads the stream from its first message, "new" only messages
+          published after the pipeline starts.
+        type: string
+        default: all
+        validations:
+          - type: inclusion
+            value: all,new
+      - name: deliverSubject
+        description: DeliverSubject is deprecated and ignored.
+        type: string
+        default: ""
+        validations: []
+      - name: durable
+        description: |-
+          Durable is deprecated. It is used only to find the consumer connector
+          v0.3.x created under this name, to convert a v0.3.x position exactly.
+          The source keeps no consumer of its own.
+        type: string
+        default: ""
+        validations: []
+      - name: fetchBatchSize
+        description: |-
+          FetchBatchSize is the most messages one fetch returns. The source checks
+          the stream once per fetch, whatever its size, so a larger batch costs
+          less per record. It does not change what is checked.
+        type: int
+        default: "1000"
+        validations:
+          - type: greater-than
+            value: "0"
+      - name: legacyPosition
+        description: |-
+          LegacyPosition is what the source does with a position written by
+          connector v0.3.x ({"opt_seq":N}) that cannot be converted: "fail" stops
+          with nats.position.legacy; "replay" re-reads the stream from its first
+          message and stops with nats.position.legacy_history_gone if retention
+          already removed the start of the stream; "replayRetained" re-reads from
+          the first message still in the stream.
+        type: string
+        default: fail
+        validations:
+          - type: inclusion
+            value: fail,replay,replayRetained
+      - name: maxReconnects
+        description: |-
+          MaxReconnects sets the number of reconnect attempts that will be
+          tried before giving up. If negative, then it will never give up
+          trying to reconnect.
+        type: int
+        default: "5"
+        validations: []
+      - name: nkeyPath
+        description: |-
+          NKeyPath is the path to an NKey.
+          See https://docs.nats.io/using-nats/developer/connecting/nkey.
+        type: string
+        default: ""
+        validations: []
+      - name: reconnectWait
+        description: ReconnectWait is the wait time between reconnect attempts.
+        type: duration
+        default: 5s
+        validations: []
+      - name: tls.clientCertPath
+        description: |-
+          TLSClientCertPath is the path to a client certificate.
+          For more details see https://docs.nats.io/using-nats/developer/connecting/tls.
+        type: string
+        default: ""
+        validations: []
+      - name: tls.clientPrivateKeyPath
+        description: |-
+          TLSClientPrivateKeyPath is the path to a private key.
+          For more details see https://docs.nats.io/using-nats/developer/connecting/tls.
+        type: string
+        default: ""
+        validations: []
+      - name: tls.rootCACertPath
+        description: TLSRootCACertPath is the path to a root CA certificate.
+        type: string
+        default: ""
+        validations: []
+      - name: sdk.batch.delay
+        description: |-
+          Maximum delay before an incomplete batch is read from the source. 0
+          returns what is already queued without waiting.
+        type: duration
+        default: "0"
+        validations: []
+      - name: sdk.batch.size
+        description: Maximum size of batch before it gets read from the source.
+        type: int
+        default: "100"
+        validations:
+          - type: greater-than
+            value: "-1"
+      - name: sdk.schema.context.enabled
+        description: |-
+          Specifies whether to use a schema context name. If set to false, no schema context name will
+          be used, and schemas will be saved with the subject name specified in the connector
+          (not safe because of name conflicts).
+        type: bool
+        default: "true"
+        validations: []
+      - name: sdk.schema.context.name
+        description: |-
+          Schema context name to be used. Used as a prefix for all schema subject names.
+          If empty, defaults to the connector ID.
+        type: string
+        default: ""
+        validations: []
+      - name: sdk.schema.extract.key.enabled
+        description: Whether to extract and encode the record key with a schema.
+        type: bool
+        default: "true"
+        validations: []
+      - name: sdk.schema.extract.key.subject
+        description: |-
+          The subject of the key schema. If the record metadata contains the field
+          "opencdc.collection" it is prepended to the subject name and separated
+          with a dot.
+        type: string
+        default: key
+        validations: []
+      - name: sdk.schema.extract.payload.enabled
+        description: Whether to extract and encode the record payload with a schema.
+        type: bool
+        default: "true"
+        validations: []
+      - name: sdk.schema.extract.payload.subject
+        description: |-
+          The subject of the payload schema. If the record metadata contains the
+          field "opencdc.collection" it is prepended to the subject name and
+          separated with a dot.
+        type: string
+        default: payload
+        validations: []
+      - name: sdk.schema.extract.type
+        description: The type of the payload schema.
+        type: string
+        default: avro
+        validations:
+          - type: inclusion
+            value: avro
+  destination:
+    parameters:
+      - name: subject
+        description: Subject is the subject name.
+        type: string
+        default: ""
+        validations:
+          - type: required
+            value: ""
+      - name: urls
+        description: URLs defines connection URLs.
+        type: string
+        default: ""
+        validations:
+          - type: required
+            value: ""
+      - name: connectionName
+        description: |-
+          ConnectionName is the name of the connection that the connector establishes.
+          Setting the connection is useful when monitoring the connector.
+          The default value is the connector ID.
+          See https://docs.nats.io/using-nats/developer/connecting/name.
+        type: string
+        default: ""
+        validations: []
+      - name: credentialsFilePath
+        description: |-
+          CredentialsFilePath is the path to a credentials file.
+          See https://docs.nats.io/using-nats/developer/connecting/creds.
+        type: string
+        default: ""
+        validations: []
+      - name: maxReconnects
+        description: |-
+          MaxReconnects sets the number of reconnect attempts that will be
+          tried before giving up. If negative, then it will never give up
+          trying to reconnect.
+        type: int
+        default: "5"
+        validations: []
+      - name: nkeyPath
+        description: |-
+          NKeyPath is the path to an NKey.
+          See https://docs.nats.io/using-nats/developer/connecting/nkey.
+        type: string
+        default: ""
+        validations: []
+      - name: reconnectWait
+        description: ReconnectWait is the wait time between reconnect attempts.
+        type: duration
+        default: 5s
+        validations: []
+      - name: retryAttempts
+        description: RetryAttempts is the number of attempts to send a message after a failure.
+        type: int
+        default: "3"
+        validations:
+          - type: greater-than
+            value: "0"
+      - name: retryWait
+        description: RetryWait is the retry wait time after a failure to send a message.
+        type: duration
+        default: 5s
+        validations: []
+      - name: tls.clientCertPath
+        description: |-
+          TLSClientCertPath is the path to a client certificate.
+          For more details see https://docs.nats.io/using-nats/developer/connecting/tls.
+        type: string
+        default: ""
+        validations: []
+      - name: tls.clientPrivateKeyPath
+        description: |-
+          TLSClientPrivateKeyPath is the path to a private key.
+          For more details see https://docs.nats.io/using-nats/developer/connecting/tls.
+        type: string
+        default: ""
+        validations: []
+      - name: tls.rootCACertPath
+        description: TLSRootCACertPath is the path to a root CA certificate.
+        type: string
+        default: ""
+        validations: []
+      - name: sdk.batch.delay
+        description: Maximum delay before an incomplete batch is written to the destination.
+        type: duration
+        default: "0"
+        validations: []
+      - name: sdk.batch.size
+        description: Maximum size of batch before it gets written to the destination.
+        type: int
+        default: "0"
+        validations:
+          - type: greater-than
+            value: "-1"
+      - name: sdk.rate.burst
+        description: |-
+          Allow bursts of at most X records (0 or less means that bursts are not
+          limited). Only takes effect if a rate limit per second is set. Note that
+          if `sdk.batch.size` is bigger than `sdk.rate.burst`, the effective batch
+          size will be equal to `sdk.rate.burst`.
+        type: int
+        default: "0"
+        validations:
+          - type: greater-than
+            value: "-1"
+      - name: sdk.rate.perSecond
+        description: Maximum number of records written per second (0 means no rate limit).
+        type: float
+        default: "0"
+        validations:
+          - type: greater-than
+            value: "-1"
+      - name: sdk.record.format
+        description: |-
+          The format of the output record. See the Conduit documentation for a full
+          list of supported formats (https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format).
+        type: string
+        default: opencdc/json
+        validations: []
+      - name: sdk.record.format.options
+        description: |-
+          Options to configure the chosen output record format. Options are normally
+          key=value pairs separated with comma (e.g. opt1=val2,opt2=val2), except
+          for the `template` record format, where options are a Go template.
+        type: string
+        default: ""
+        validations: []
+      - name: sdk.schema.extract.key.enabled
+        description: Whether to extract and decode the record key with a schema.
+        type: bool
+        default: "true"
+        validations: []
+      - name: sdk.schema.extract.payload.enabled
+        description: Whether to extract and decode the record payload with a schema.
+        type: bool
+        default: "true"
+        validations: []

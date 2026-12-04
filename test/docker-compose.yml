@@ -2,7 +2,7 @@ services:
   nats:
     image: nats:2.10.20-alpine3.20
     # enable JetStream
-    command: --js --http_port 8222 --debug
+    command: --js --http_port 8222
     ports:
       - "4222:4222"
       - "8222:8222"
@@ -11,4 +11,106 @@ services:
       interval: 2s
       timeout: 10s
       retries: 5
+      start_period: 30s
+  # The oldest supported server line (2.9); every source test also runs here.
+  nats29:
+    image: nats:2.9.25-alpine3.18
+    command: --js --http_port 8222
+    ports:
+      - "4223:4222"
+      - "8223:8222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz" ]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+  # Older than the minimum supported version, for the refusal test.
+  nats28:
+    image: nats:2.8.4-alpine3.15
+    command: --js --http_port 8222
+    ports:
+      - "4224:4222"
+      - "8224:8222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz" ]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+  # A server with users and permissions, for the permission tests.
+  natsauth:
+    image: nats:2.10.20-alpine3.20
+    command: -c /etc/nats/auth.conf
+    volumes:
+      - ./nats-auth.conf:/etc/nats/auth.conf:ro
+    ports:
+      - "4225:4222"
+      - "8225:8222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz" ]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+  # A server whose permissions the permission-revoke test changes at runtime:
+  # the live config is a copy in the container, replaced and reloaded.
+  natsrevoke:
+    image: nats:2.10.20-alpine3.20
+    entrypoint: ["sh", "-c", "cp /etc/nats/allow.conf /tmp/nats.conf && exec nats-server -c /tmp/nats.conf"]
+    volumes:
+      - ./nats-revoke-allow.conf:/etc/nats/allow.conf:ro
+      - ./nats-revoke-deny.conf:/etc/nats/deny.conf:ro
+    ports:
+      - "4226:4222"
+      - "8226:8222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz" ]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+  # 3-node JetStream cluster (profile "cluster"), for the R3 leader-stepdown
+  # test: docker compose --profile cluster up -d --wait
+  n1:
+    profiles: ["cluster"]
+    image: nats:2.10.20-alpine3.20
+    command: -c /etc/nats/cluster.conf --name n1 -p 4222 -m 8222
+    volumes:
+      - ./nats-cluster.conf:/etc/nats/cluster.conf:ro
+    ports:
+      - "4231:4222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz?js-enabled-only=true" ]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+  n2:
+    profiles: ["cluster"]
+    image: nats:2.10.20-alpine3.20
+    command: -c /etc/nats/cluster.conf --name n2 -p 4222 -m 8222
+    volumes:
+      - ./nats-cluster.conf:/etc/nats/cluster.conf:ro
+    ports:
+      - "4232:4222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz?js-enabled-only=true" ]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+  n3:
+    profiles: ["cluster"]
+    image: nats:2.10.20-alpine3.20
+    command: -c /etc/nats/cluster.conf --name n3 -p 4222 -m 8222
+    volumes:
+      - ./nats-cluster.conf:/etc/nats/cluster.conf:ro
+    ports:
+      - "4233:4222"
+    healthcheck:
+      test: [ "CMD", "wget", "--output-document", "-", "http://localhost:8222/healthz?js-enabled-only=true" ]
+      interval: 2s
+      timeout: 10s
+      retries: 10
       start_period: 30s

@@ -1,0 +1,45 @@
+name: bench-verify
+
+# The verify-overhead benchmark (internal/source/bench_integration_test.go,
+# docs/benchmarks/verify-overhead.md): reads the same stream with the source
+# (verify on every fetch) and with the bare ordered reader, alternating, and
+# reports medians and spread in the job summary. Informational, not a gate.
+on:
+  pull_request:
+    paths:
+      - 'internal/source/**'
+      - '.github/workflows/bench-verify.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Benchmark
+        env:
+          NATS_BENCH: '1'
+        run: |
+          docker compose -f test/docker-compose.yml up -d --wait nats
+          # The default fetchBatchSize (1000) and the old constant (100), for
+          # the batch comparison in docs/benchmarks/verify-overhead.md.
+          for batch in 1000 100; do
+            NATS_BENCH_BATCH=$batch go test -v -count=1 -timeout 12m --tags=integration \
+              -run '^TestBench_VerifyOverhead$' ./internal/source/ | tee "bench-$batch.log"
+            {
+              echo "### Verify overhead, fetch batch $batch"
+              echo '```'
+              grep -E 'with verify|without verify|VERIFY_OVERHEAD' "bench-$batch.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done

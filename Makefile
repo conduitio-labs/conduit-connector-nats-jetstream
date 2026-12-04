@@ -11,9 +11,10 @@ test:
 .PHONY: test-integration
 test-integration:
 	# run required docker containers, execute integration tests, stop containers after tests
-	docker compose -f test/docker-compose.yml up -d --wait
-	go test $(GOTEST_FLAGS) -v -race --tags=integration ./...; ret=$$?; \
-		docker compose -f test/docker-compose.yml down; \
+	docker compose -f test/docker-compose.yml --profile cluster up -d --wait
+	NATS_CLUSTER_URL=nats://127.0.0.1:4231,nats://127.0.0.1:4232,nats://127.0.0.1:4233 \
+		go test $(GOTEST_FLAGS) -v -race -timeout 40m --tags=integration ./...; ret=$$?; \
+		docker compose -f test/docker-compose.yml --profile cluster down; \
 		exit $$ret
 
 .PHONY: fmt

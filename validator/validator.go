@@ -110,7 +110,7 @@ func urlErr(name string) error {
 func getFieldKey(data any, fieldName string) string {
 	// if the data is not pointer or it's nil, return a fieldName.
 	val := reflect.ValueOf(data)
-	if val.Kind() != reflect.Ptr || val.IsNil() {
+	if val.Kind() != reflect.Pointer || val.IsNil() {
 		return fieldName
 	}
 
